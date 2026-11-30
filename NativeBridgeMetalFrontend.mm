@@ -1335,7 +1335,8 @@ NB_RESOURCE_SPI
 // mapping, allocation identity or size needs a separate import; ordinary
 // caller-owned no-copy buffers do not enter this cache.
 static NSMapTable<NSValue *,NBBuffer *> *gSurfaceImports;
-static std::mutex gSurfaceImportLock;
+// Never destroyed: completion threads and the idle import trim timer may still acquire it while the process exits.
+static std::mutex &gSurfaceImportLock=*new std::mutex;
 // Core Animation makes a texture of each window surface at every frame and drops it when the frame completes, so the weak table
 // lost the import between frames and each frame imported every surface again (allocate, map, free). As Metal keeps a surface's GPU
 // mapping for as long as the surface lives, an import stays held while anything else in this process still retains its surface (the
@@ -1344,16 +1345,53 @@ static std::mutex gSurfaceImportLock;
 // completion and on memory pressure (native_bridge_metal_trim_surface_imports).
 #include <map>
 #include <tuple>
-struct HeldImport {NBBuffer *buffer;IOSurfaceRef surface;};
+struct HeldImport {NBBuffer *buffer;IOSurfaceRef surface;uint64_t lastUsedNs;};
 // Under gSurfaceImportLock. Never destroyed: a completion thread may still trim it while the process exits.
 static auto &gHeldImports=*new std::map<std::tuple<uint64_t,uint64_t,uint64_t>,HeldImport>;
+static bool gHeldImportTimerArmed=false;
 static NSUInteger gSurfaceImportsPruned=64;     // the table size at which dead associations are next pruned
-// Drops (into `gone`, released by the caller outside the lock) every held import whose surface only the import still retains, or every
-// one when `all`.
+static uint64_t heldImportIdleNs(void) {
+ static uint64_t cached=[]() -> uint64_t {
+  const char *v=getenv("NATIVE_METAL_IMPORT_IDLE_MS");
+  if(!v || !*v)return 5000ULL*1000000ULL;
+  char *end=nullptr;
+  unsigned long long ms=strtoull(v,&end,10);
+  if(end==v)return 5000ULL*1000000ULL;
+  if(ms==0)return 0;
+  if(ms<500)ms=500;
+  if(ms>300000)ms=300000;
+  return (uint64_t)ms*1000000ULL;
+ }();
+ return cached;
+}
+static void trimHeldImports(bool all);
+static void pruneHeldImports(bool all,std::vector<NBBuffer *> &gone);
+static void armHeldImportTrimLocked(void) {
+ if(gHeldImportTimerArmed || gHeldImports.empty() || !heldImportIdleNs())return;
+ gHeldImportTimerArmed=true;
+ dispatch_after(dispatch_time(DISPATCH_TIME_NOW,2LL*NSEC_PER_SEC),
+  dispatch_get_global_queue(QOS_CLASS_UTILITY,0),^{
+   std::vector<NBBuffer *> gone;
+   {
+    std::lock_guard<std::mutex> lock(gSurfaceImportLock);
+    gHeldImportTimerArmed=false;
+    pruneHeldImports(false,gone);
+    if(!gHeldImports.empty())armHeldImportTrimLocked();
+   }
+   gone.clear();
+  });
+}
+// Drops (into `gone`, released by the caller outside the lock) every held import whose surface only the import still retains,
+// or that has been idle for `heldImportIdleNs()` (releasing wired IOSurfaces of background tabs/windows even when memory pressure
+// notifications have not fired), or every one when `all`.
 static void pruneHeldImports(bool all,std::vector<NBBuffer *> &gone) {
+ const uint64_t idleNs=all?0:heldImportIdleNs();
+ const uint64_t nowNs=idleNs?clock_gettime_nsec_np(CLOCK_UPTIME_RAW):0;
  for(auto it=gHeldImports.begin();it!=gHeldImports.end();) {
-  if(all || CFGetRetainCount(it->second.surface)<=1){gone.push_back(it->second.buffer);it=gHeldImports.erase(it);}
-  else ++it;
+  if(all || CFGetRetainCount(it->second.surface)<=1 ||
+     (idleNs && nowNs>=it->second.lastUsedNs && nowNs-it->second.lastUsedNs>=idleNs)) {
+   gone.push_back(it->second.buffer);it=gHeldImports.erase(it);
+  } else ++it;
  }
 }
 static void trimHeldImports(bool all) {
@@ -1459,7 +1497,8 @@ static void watchImportPressure() {
 // authentication inside CFGetRetainCount, called from pruneHeldImports at a command buffer's completion).
 static void holdImport(uint64_t identity,uint64_t address,uint64_t bytes,NBBuffer *buffer,std::vector<NBBuffer *> &gone) {
  pruneHeldImports(false,gone);
- gHeldImports[{identity,address,bytes}]={buffer,buffer.importedSurface};
+ gHeldImports[{identity,address,bytes}]={buffer,buffer.importedSurface,clock_gettime_nsec_np(CLOCK_UPTIME_RAW)};
+ armHeldImportTrimLocked();
 }
 static uint32_t surfaceSeed(const void *context);
 static NBBuffer *surfaceBuffer(IOSurfaceRef surface,void *base,size_t bytes) {

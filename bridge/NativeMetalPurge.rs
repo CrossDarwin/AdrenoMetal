@@ -82,10 +82,10 @@ impl Purge {
     }
 
     /// Idle age before a Volatile or Empty resource is discarded without memory pressure.
-    /// Defaults to 5000 ms (matching the pre-v2 spare-block age and avoiding 250 ms thrashing);
+    /// Defaults to 2000 ms (8x above the 250 ms thrash point while reclaiming volatile surfaces 2.5x sooner);
     /// overridable via `NATIVE_METAL_PURGE_AGE_MS` (clamped to 50..=300000 ms).
     pub fn age() -> Duration {
-        const DEFAULT_AGE_MS: u64 = 5_000;
+        const DEFAULT_AGE_MS: u64 = 2_000;
         const MIN_AGE_MS: u64 = 50;
         const MAX_AGE_MS: u64 = 300_000;
         static AGE: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();

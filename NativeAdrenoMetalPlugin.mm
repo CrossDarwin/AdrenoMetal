@@ -411,17 +411,23 @@ static id deviceForPort(unsigned port) {
         else setenv("METAL2VULKAN_LAZY_STAGING", "1", 1);
         if (bootArgSet("m2v-trim-reserves=0")) unsetenv("METAL2VULKAN_TRIM_RESERVES");
         else setenv("METAL2VULKAN_TRIM_RESERVES", "1", 1);
+        const char *prog = getprogname();
+        const bool isCompositor = prog && (!strcmp(prog, "WindowServer") || !strcmp(prog, "backboardd"));
         char m6Val[32] = {};
         if (bootArgValue("m2v-reserve-idle-ms=", m6Val, sizeof m6Val)) setenv("METAL2VULKAN_RESERVE_IDLE_MS", m6Val, 1);
-        else unsetenv("METAL2VULKAN_RESERVE_IDLE_MS");
+        else setenv("METAL2VULKAN_RESERVE_IDLE_MS", "2000", 1);
         if (bootArgValue("m2v-reserve-low-water-mb=", m6Val, sizeof m6Val)) setenv("METAL2VULKAN_RESERVE_LOW_WATER_MB", m6Val, 1);
         else unsetenv("METAL2VULKAN_RESERVE_LOW_WATER_MB");
+        if (bootArgValue("m2v-purge-age-ms=", m6Val, sizeof m6Val)) setenv("NATIVE_METAL_PURGE_AGE_MS", m6Val, 1);
+        else unsetenv("NATIVE_METAL_PURGE_AGE_MS");
+        if (bootArgValue("m2v-import-idle-ms=", m6Val, sizeof m6Val)) setenv("NATIVE_METAL_IMPORT_IDLE_MS", m6Val, 1);
+        else unsetenv("NATIVE_METAL_IMPORT_IDLE_MS");
         if (bootArgSet("tu-bo-cache-trim=0")) unsetenv("TU_DARWIN_BO_CACHE_IDLE_TRIM");
         else setenv("TU_DARWIN_BO_CACHE_IDLE_TRIM", "1", 1);
         if (bootArgValue("tu-bo-cache-max-bo-mb=", m6Val, sizeof m6Val)) setenv("TU_DARWIN_BO_CACHE_MAX_BO_MB", m6Val, 1);
-        else unsetenv("TU_DARWIN_BO_CACHE_MAX_BO_MB");
+        else setenv("TU_DARWIN_BO_CACHE_MAX_BO_MB", isCompositor ? "16" : "8", 1);
         if (bootArgValue("tu-bo-cache-max-mb=", m6Val, sizeof m6Val)) setenv("TU_DARWIN_BO_CACHE_MAX_MB", m6Val, 1);
-        else unsetenv("TU_DARWIN_BO_CACHE_MAX_MB");
+        else setenv("TU_DARWIN_BO_CACHE_MAX_MB", isCompositor ? "48" : "16", 1);
         // tu-autotune=0..4: M5.0 promoted default ON = profiled (tu-autotune=1); =0 restores legacy bandwidth mode.
         unsetenv("TU_AUTOTUNE_ALGO");
         unsetenv("TU_AUTOTUNE_FLAGS");
