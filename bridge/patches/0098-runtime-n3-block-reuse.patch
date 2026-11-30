@@ -1,16 +1,3 @@
-From 71a4c43d302038431b6b5f0681547d7bcb9e16e9 Mon Sep 17 00:00:00 2001
-From: Jelly10086 <Oo40469600@outlook.com>
-Date: Tue, 1 Dec 2026 04:28:01 +0800
-Subject: [PATCH] runtime: N3 fence-retired block reuse cache and copy-bytes
- split observation
-
----
- crates/metal2vulkan-runtime/src/counters.rs | 129 ++-
- crates/metal2vulkan-runtime/src/device.rs   |  31 +-
- crates/metal2vulkan-runtime/src/lib.rs      |   4 +-
- crates/metal2vulkan-runtime/src/memory.rs   | 877 +++++++++++++++++++-
- 4 files changed, 1007 insertions(+), 34 deletions(-)
-
 diff --git a/crates/metal2vulkan-runtime/src/counters.rs b/crates/metal2vulkan-runtime/src/counters.rs
 index b46f07bec..b10004a09 100644
 --- a/crates/metal2vulkan-runtime/src/counters.rs
@@ -201,10 +188,10 @@ index b46f07bec..b10004a09 100644
 +    }
  }
 diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
-index 28fbef169..a2068c59c 100644
+index 53697ee97..4243da020 100644
 --- a/crates/metal2vulkan-runtime/src/device.rs
 +++ b/crates/metal2vulkan-runtime/src/device.rs
-@@ -261,6 +261,11 @@ pub(crate) fn trim_reserves_allowed_value(value: Option<&std::ffi::OsStr>) -> bo
+@@ -286,6 +286,11 @@ pub(crate) fn trim_reserves_allowed_value(value: Option<&std::ffi::OsStr>) -> bo
      value == Some(std::ffi::OsStr::new("1"))
  }
  
@@ -216,7 +203,7 @@ index 28fbef169..a2068c59c 100644
  pub(crate) fn parse_env_u64_default(value: Option<&std::ffi::OsStr>, default: u64) -> u64 {
      value
          .and_then(|v| v.to_str())
-@@ -960,6 +965,11 @@ impl Device {
+@@ -985,6 +990,11 @@ impl Device {
  
          let work = Work::new();
          let alignment = memory::buffer_alignment(&device);
@@ -228,7 +215,7 @@ index 28fbef169..a2068c59c 100644
          let pool_policy = crate::memory::PoolPolicy {
              lazy_staging: lazy_staging_allowed_value(
                  std::env::var_os("METAL2VULKAN_LAZY_STAGING").as_deref(),
-@@ -967,16 +977,27 @@ impl Device {
+@@ -992,16 +1002,27 @@ impl Device {
              trim_reserves: trim_reserves_allowed_value(
                  std::env::var_os("METAL2VULKAN_TRIM_RESERVES").as_deref(),
              ),
@@ -277,7 +264,7 @@ index c8fe45732..87ce6d8db 100644
  #[cfg(windows)]
  pub use d3d11::D3d11Plane;
 diff --git a/crates/metal2vulkan-runtime/src/memory.rs b/crates/metal2vulkan-runtime/src/memory.rs
-index c344a8bca..f1ebe7d64 100644
+index c344a8bca..99eaa8b19 100644
 --- a/crates/metal2vulkan-runtime/src/memory.rs
 +++ b/crates/metal2vulkan-runtime/src/memory.rs
 @@ -16,7 +16,7 @@ use crate::reaper::{Free, Job};
@@ -316,7 +303,7 @@ index c344a8bca..f1ebe7d64 100644
  }
  
  impl Default for PoolPolicy {
-@@ -696,10 +701,327 @@ impl Default for PoolPolicy {
+@@ -696,10 +701,358 @@ impl Default for PoolPolicy {
              trim_reserves: false,
              reserve_idle_ns: 5_000_000_000,
              reserve_low_water_bytes: 1 << 20,
@@ -391,6 +378,8 @@ index c344a8bca..f1ebe7d64 100644
 +    evicted_ready: VecDeque<Allocation>,
 +    /// Unretired allocations evicted by cap or purge; freed by `m2v-blocks` once `Wait::over`.
 +    draining_pending: VecDeque<(Allocation, Wait)>,
++    /// Incremented on every `purge_all()` so off-lock `Wait::over` checks never re-insert stale entries.
++    purge_epoch: u64,
 +}
 +
 +impl ReuseCache {
@@ -532,6 +521,34 @@ index c344a8bca..f1ebe7d64 100644
 +        evicted
 +    }
 +
++    /// Completes an off-lock `Wait::over` check for a popped `PendingReuse`.
++    /// If `purge_all()` ran while the lock was dropped (`purge_epoch != epoch_before`), the entry
++    /// is never re-inserted into the reuse cache (queued for free instead).
++    /// Returns `(handled_as_purged_or_promoted, evicted_count)`.
++    fn finish_pending_check(
++        &mut self,
++        entry: PendingReuse,
++        over: bool,
++        epoch_before: u64,
++        cap_bytes: u64,
++    ) -> (bool, usize) {
++        if self.purge_epoch != epoch_before {
++            if over {
++                self.evicted_ready.push_back(entry.allocation);
++            } else {
++                self.draining_pending.push_back((entry.allocation, entry.wait));
++            }
++            return (true, 1);
++        }
++        if over {
++            let evicted = self.promote_one_ready(entry, cap_bytes);
++            return (true, evicted);
++        }
++        self.pending_bytes = self.pending_bytes.saturating_add(entry.allocation.len);
++        self.pending.push_front(entry);
++        (false, 0)
++    }
++
 +    /// Takes a fence-retired (`ready`) allocation matching `(class, memory_type)` and fitting
 +    /// `len` (preferring exact `target_size`, or within 25% slack for long takes).
 +    /// NEVER hands out entries from `pending`.
@@ -602,6 +619,7 @@ index c344a8bca..f1ebe7d64 100644
 +    /// Memory-pressure purge: drains all ready and pending cached blocks so `m2v-blocks` frees
 +    /// them (ready immediately, pending once retired) without ever reusing them.
 +    fn purge_all(&mut self) -> usize {
++        self.purge_epoch = self.purge_epoch.wrapping_add(1);
 +        let mut count = 0usize;
 +        for (_, mut q) in std::mem::take(&mut self.ready) {
 +            while let Some(e) = q.pop_front() {
@@ -644,7 +662,7 @@ index c344a8bca..f1ebe7d64 100644
  pub(crate) struct Pool {
      state: Mutex<State>,
      policy: PoolPolicy,
-@@ -862,6 +1184,15 @@ struct State {
+@@ -862,6 +1215,15 @@ struct State {
      /// The bytes of the consumer's blocks in the Private units, the pool's share of
      /// [`Gauges::private_unit_used_bytes`](crate::Gauges::private_unit_used_bytes).
      unit_take_bytes: u64,
@@ -660,7 +678,7 @@ index c344a8bca..f1ebe7d64 100644
      /// For the device tests: the blocks given back.
      #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
      returned: HashSet<BlockId>,
-@@ -987,6 +1318,11 @@ impl Pool {
+@@ -987,6 +1349,11 @@ impl Pool {
                  unmapped: false,
                  idle_bytes: [0, 0],
                  unit_take_bytes: 0,
@@ -672,7 +690,7 @@ index c344a8bca..f1ebe7d64 100644
                  #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
                  returned: HashSet::new(),
                  #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
-@@ -1224,8 +1560,99 @@ impl Pool {
+@@ -1224,8 +1591,99 @@ impl Pool {
              self.changed.notify_all();
              return Ok(took(carve.block(id, class, len), false));
          }
@@ -773,7 +791,7 @@ index c344a8bca..f1ebe7d64 100644
          let mut state = self.lock();
          state.maybe_rearm_reserve(
              class,
-@@ -1239,19 +1666,21 @@ impl Pool {
+@@ -1239,19 +1697,21 @@ impl Pool {
      }
  
      /// Makes block `id` of `len` bytes at a multiple of `align` at the start of an allocation of
@@ -798,7 +816,30 @@ index c344a8bca..f1ebe7d64 100644
          let made = crate::host_time();
          allocation.made = (started, made.saturating_sub(started));
          let bytes = allocation.len;
-@@ -1333,7 +1762,8 @@ impl Pool {
+@@ -1328,12 +1788,31 @@ impl Pool {
+     /// Sets the class's idle gauges: its idle allocations' bytes, when the oldest idle one the
+     /// idle rule weighs became idle, its reserve's bytes, and the bytes of its long allocations
+     /// that hold a block of a later take.
++    /// Shrinks `state.reuse` whenever `pool_idle_bytes()` grows so `pool_idle + reuse` strictly
++    /// respects the shared non-additive `block_reuse_cap_bytes` cap.
++    fn trim_reuse_to_shared_cap(&self, state: &mut State) {
++        if !self.policy.block_reuse {
++            return;
++        }
++        let effective_cap = self
++            .policy
++            .block_reuse_cap_bytes
++            .saturating_sub(state.pool_idle_bytes());
++        let evicted = state.reuse.enforce_cap(0, effective_cap);
++        if evicted > 0 {
++            self.counters.block_reuse_evictions(evicted as u64);
++            self.counters
++                .set_block_reuse_bytes_held(state.reuse.total_bytes());
++        }
++    }
++
+     fn settle(&self, state: &mut State, class: MemoryClass) {
+         let index = class.index();
          let idle: u64 = (state.allocations[index].iter())
              .filter(|allocation| allocation.live == 0)
              .map(|allocation| allocation.len)
@@ -808,7 +849,7 @@ index c344a8bca..f1ebe7d64 100644
          let was = state.idle_bytes[index];
          if idle > was {
              self.counters.rise_by(class.idle_gauge(), idle - was);
-@@ -1433,6 +1863,8 @@ impl Pool {
+@@ -1433,6 +1912,8 @@ impl Pool {
          self.counters.fall_by(class.placed_gauge(), memory.len);
          let mut state = self.lock();
          state.failed[class.index()] = false;
@@ -817,7 +858,7 @@ index c344a8bca..f1ebe7d64 100644
          if let Some(allocation) = state.find(class, memory.memory) {
              allocation.free.give(memory.base, memory.len);
              allocation.live -= 1;
-@@ -1440,10 +1872,28 @@ impl Pool {
+@@ -1440,10 +1921,30 @@ impl Pool {
              if allocation.live == 0 {
                  allocation.texture = false;
                  // Its idle time starts now, however long ago the block was released.
@@ -841,13 +882,15 @@ index c344a8bca..f1ebe7d64 100644
 +                    self.counters
 +                        .set_block_reuse_bytes_held(state.reuse.total_bytes());
 +                } else {
-+                    // Larger than remaining shared idle budget: keep in normal pool so IDLE_AGE_NANOS frees it promptly.
++                    // Larger than remaining shared idle budget: keep in normal pool so IDLE_AGE_NANOS frees it promptly,
++                    // and shrink ReuseCache immediately so pool_idle + reuse strictly stays within shared cap.
 +                    state.allocations[class.index()].push(allocation);
++                    self.trim_reuse_to_shared_cap(&mut state);
 +                }
              }
          }
          #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
-@@ -1631,6 +2081,18 @@ impl State {
+@@ -1631,6 +2132,18 @@ impl State {
      /// takes come and go within a unit's bytes keeps its reserve with no allocation made or freed.
      /// A long allocation, which a take longer than the unit made for itself, is never the reserve:
      /// the rule frees it at its idle age, so it is not held for the device's life.
@@ -866,7 +909,7 @@ index c344a8bca..f1ebe7d64 100644
      fn unit_free_bytes(&self, class: MemoryClass) -> u64 {
          self.allocations[class.index()]
              .iter()
-@@ -1814,6 +2276,7 @@ pub(crate) fn run(core: Arc<Core>) {
+@@ -1814,6 +2327,7 @@ pub(crate) fn run(core: Arc<Core>) {
      }
      let pool = &core.pool;
      let mut state = pool.lock();
@@ -874,7 +917,7 @@ index c344a8bca..f1ebe7d64 100644
      loop {
          // A free whose wait is not over holds; a retirement round since this read wakes it.
          let round = pool.rounds.load(Ordering::SeqCst);
-@@ -1821,6 +2284,10 @@ pub(crate) fn run(core: Arc<Core>) {
+@@ -1821,6 +2335,10 @@ pub(crate) fn run(core: Arc<Core>) {
          if state.stop {
              let ring = state.asked[Internal::RingBlock.index()];
              state.asked = [false; INTERNALS];
@@ -885,7 +928,7 @@ index c344a8bca..f1ebe7d64 100644
              pool.changed.notify_all();
              drop(state);
              if ring {
-@@ -1840,6 +2307,67 @@ pub(crate) fn run(core: Arc<Core>) {
+@@ -1840,6 +2358,69 @@ pub(crate) fn run(core: Arc<Core>) {
              pool.changed.notify_all();
              continue;
          }
@@ -927,18 +970,22 @@ index c344a8bca..f1ebe7d64 100644
 +        }
 +        if let Some(mut entry) = state.reuse.pending.pop_front() {
 +            let entry_len = entry.allocation.len;
++            let class = entry.allocation.class;
++            let epoch_before = state.reuse.purge_epoch;
 +            state.reuse.pending_bytes = state.reuse.pending_bytes.saturating_sub(entry_len);
 +            pool.awaiting.store(true, Ordering::SeqCst);
 +            drop(state);
 +            let over = entry.wait.over(&core);
 +            state = pool.lock();
-+            if over {
-+                let class = entry.allocation.class;
-+                let effective_cap = pool
-+                    .policy
-+                    .block_reuse_cap_bytes
-+                    .saturating_sub(state.pool_idle_bytes());
-+                let evicted = state.reuse.promote_one_ready(entry, effective_cap);
++            let effective_cap = pool
++                .policy
++                .block_reuse_cap_bytes
++                .saturating_sub(state.pool_idle_bytes());
++            let (done, evicted) =
++                state
++                    .reuse
++                    .finish_pending_check(entry, over, epoch_before, effective_cap);
++            if done {
 +                core.counters.block_reuse_evictions(evicted as u64);
 +                core.counters
 +                    .set_block_reuse_bytes_held(state.reuse.total_bytes());
@@ -946,14 +993,12 @@ index c344a8bca..f1ebe7d64 100644
 +                pool.changed.notify_all();
 +                continue;
 +            }
-+            state.reuse.pending_bytes = state.reuse.pending_bytes.saturating_add(entry_len);
-+            state.reuse.pending.push_front(entry);
 +            held = true;
 +        }
          let own;
          (state, own) = ripe(&core, state, |state| &mut state.owned, &mut held);
          if let Some((memory, release)) = own {
-@@ -1876,6 +2404,7 @@ pub(crate) fn run(core: Arc<Core>) {
+@@ -1876,6 +2457,7 @@ pub(crate) fn run(core: Arc<Core>) {
              !state.failed[class.index()]
                  && !state.reserve_suppressed[class.index()]
                  && !state.whole(class)
@@ -961,7 +1006,15 @@ index c344a8bca..f1ebe7d64 100644
          });
          if let Some(class) = wanted {
              drop(state);
-@@ -1929,6 +2458,33 @@ pub(crate) fn run(core: Arc<Core>) {
+@@ -1887,6 +2469,7 @@ pub(crate) fn run(core: Arc<Core>) {
+                     allocation.ahead = true;
+                     allocation.idle_since = crate::host_time();
+                     state.allocations[class.index()].push(allocation);
++                    pool.trim_reuse_to_shared_cap(&mut state);
+                 }
+                 None => state.failed[class.index()] = true,
+             }
+@@ -1929,6 +2512,33 @@ pub(crate) fn run(core: Arc<Core>) {
                  }
              }
          }
@@ -995,7 +1048,7 @@ index c344a8bca..f1ebe7d64 100644
          let mut gone = None;
          for class in MemoryClass::ALL {
              let rule = pool.rule(&state, class, now);
-@@ -2043,6 +2599,18 @@ pub(crate) unsafe fn allocate_spilling(
+@@ -2043,6 +2653,18 @@ pub(crate) unsafe fn allocate_spilling(
      info: &vk::MemoryAllocateInfo<'_>,
      site: Option<Site>,
  ) -> Result<(vk::DeviceMemory, bool), Error> {
@@ -1014,7 +1067,7 @@ index c344a8bca..f1ebe7d64 100644
      let out = |result: &Result<vk::DeviceMemory, Error>| {
          result.as_ref().is_err_and(Error::is_out_of_device_memory)
      };
-@@ -2061,7 +2629,7 @@ pub(crate) unsafe fn allocate_spilling(
+@@ -2061,7 +2683,7 @@ pub(crate) unsafe fn allocate_spilling(
          },
      };
      if class == MemoryClass::Shared {
@@ -1023,7 +1076,7 @@ index c344a8bca..f1ebe7d64 100644
      }
      for index in (0..u32::BITS).filter(|&index| index != first && bits & (1 << index) != 0) {
          if !out(&result) {
-@@ -2080,10 +2648,10 @@ pub(crate) unsafe fn allocate_spilling(
+@@ -2080,10 +2702,10 @@ pub(crate) unsafe fn allocate_spilling(
              )
          };
          if let Ok(memory) = result {
@@ -1036,7 +1089,7 @@ index c344a8bca..f1ebe7d64 100644
  }
  
  /// `vkAllocateMemory`, every allocation the runtime makes: one more live allocation in
-@@ -2180,8 +2748,8 @@ fn make_allocation(
+@@ -2180,8 +2802,8 @@ fn make_allocation(
      let bits = requirements.memory_type_bits;
      // SAFETY: the floor chose the memory type for buffers of this usage on this device, and
      // `bufferDeviceAddress` is enabled; a spill takes a type the buffer's requirements allow.
@@ -1047,7 +1100,7 @@ index c344a8bca..f1ebe7d64 100644
              Ok(made) => made,
              Err(error) => {
                  // SAFETY: the buffer is unused.
-@@ -2192,6 +2760,7 @@ fn make_allocation(
+@@ -2192,6 +2814,7 @@ fn make_allocation(
      let mut allocation = Allocation {
          id,
          class,
@@ -1055,7 +1108,7 @@ index c344a8bca..f1ebe7d64 100644
          memory,
          buffer,
          address: 0,
-@@ -3006,8 +3575,15 @@ pub(crate) fn free_all(core: &mut Core) {
+@@ -3006,8 +3629,15 @@ pub(crate) fn free_all(core: &mut Core) {
              idle[index] = state.idle_bytes[index];
              state.idle_bytes[index] = 0;
          }
@@ -1071,7 +1124,7 @@ index c344a8bca..f1ebe7d64 100644
      for class in MemoryClass::ALL {
          let shared = class == MemoryClass::Shared;
          core.counters
-@@ -3039,29 +3615,43 @@ pub(crate) fn free_all(core: &mut Core) {
+@@ -3039,29 +3669,43 @@ pub(crate) fn free_all(core: &mut Core) {
  }
  
  impl Core {
@@ -1128,7 +1181,7 @@ index c344a8bca..f1ebe7d64 100644
              self.pool.settle(&mut state, class);
          }
          self.pool.changed.notify_all();
-@@ -3089,6 +3679,7 @@ mod m6_wired_memory_tests {
+@@ -3089,6 +3733,7 @@ mod m6_wired_memory_tests {
          Allocation {
              id: AllocationId(id as u32),
              class,
@@ -1136,7 +1189,7 @@ index c344a8bca..f1ebe7d64 100644
              memory: vk::DeviceMemory::from_raw(id),
              buffer: vk::Buffer::from_raw(id),
              address: id << 24,
-@@ -3264,3 +3855,237 @@ mod m6_wired_memory_tests {
+@@ -3264,3 +3909,309 @@ mod m6_wired_memory_tests {
          assert!(!state.allocations[MemoryClass::Private.index()][1].serves(4096));
      }
  }
@@ -1373,7 +1426,76 @@ index c344a8bca..f1ebe7d64 100644
 +        assert!(matches!(state.reuse.pending[0].wait, Wait::Commits(12)));
 +        assert_eq!(pool.counters.gauges().block_reuse_bytes_held, 6 << 20);
 +    }
++
++    #[test]
++    fn n3_block_reuse_purge_epoch_prevents_stale_reinsertion() {
++        let cap = 32 << 20;
++        let mut cache = ReuseCache::default();
++        cache.put(mk_alloc(70, MemoryClass::Private, 0, ALLOCATION_LEN), Wait::Progress(5), 10, cap);
++        cache.put(mk_alloc(71, MemoryClass::Private, 0, ALLOCATION_LEN), Wait::Progress(6), 20, cap);
++
++        // Simulate maker popping both pending entries while holding lock, then purge_all() firing off-lock.
++        let epoch_a = cache.purge_epoch;
++        let entry_a = cache.pending.pop_front().unwrap();
++        cache.pending_bytes -= entry_a.allocation.len;
++        let epoch_b = cache.purge_epoch;
++        let entry_b = cache.pending.pop_front().unwrap();
++        cache.pending_bytes -= entry_b.allocation.len;
++
++        cache.purge_all();
++        assert_ne!(cache.purge_epoch, epoch_a);
++
++        // First finished off-lock Wait::over == true -> must go to evicted_ready, NOT ready!
++        let (done_a, ev_a) = cache.finish_pending_check(entry_a, true, epoch_a, cap);
++        assert!(done_a && ev_a == 1);
++        assert_eq!(cache.total_bytes(), 0);
++        assert_eq!(cache.evicted_ready.len(), 1);
++        assert_eq!(cache.evicted_ready[0].id, AllocationId(70));
++
++        // Second finished off-lock Wait::over == false -> must go to draining_pending, NOT pending!
++        let (done_b, ev_b) = cache.finish_pending_check(entry_b, false, epoch_b, cap);
++        assert!(done_b && ev_b == 1);
++        assert_eq!(cache.total_bytes(), 0);
++        assert!(cache.pending.is_empty());
++        assert_eq!(cache.draining_pending.len(), 1);
++        assert_eq!(cache.draining_pending[0].0.id, AllocationId(71));
++    }
++
++    #[test]
++    fn n3_block_reuse_shrinks_when_pool_idle_grows_over_shared_cap() {
++        let policy = PoolPolicy {
++            block_reuse: true,
++            block_reuse_cap_bytes: 12 << 20,
++            block_reuse_idle_ns: 5_000_000_000,
++            ..PoolPolicy::default()
++        };
++        let pool = Pool::new(None, Counters::new(), 4096, 256, policy);
++        // Put 2 x 4 MiB blocks into ReuseCache (8 MiB held, 0 pool idle).
++        for id in [80u64, 81] {
++            let mut alloc = mk_alloc(id, MemoryClass::Private, 0, ALLOCATION_LEN);
++            let base = alloc.free.take(64 << 10, 64 << 10).unwrap();
++            let mem = alloc.carve(base).block(BlockId(id as u32), MemoryClass::Private, 64 << 10);
++            alloc.live = 1;
++            alloc.placed = 64 << 10;
++            pool.lock().allocations[MemoryClass::Private.index()].push(alloc);
++            pool.give_back(mem);
++        }
++        assert_eq!(pool.lock().reuse.total_bytes(), 8 << 20);
++
++        // A block larger than the entire cache cap stays in the ordinary pool.
++        // Its idle bytes leave no shared budget for either cached block.
++        let mut big = mk_alloc(82, MemoryClass::Private, 0, 14 << 20);
++        let base = big.free.take(14 << 20, 64 << 10).unwrap();
++        let mem = big.carve(base).block(BlockId(82), MemoryClass::Private, 14 << 20);
++        big.live = 1;
++        big.placed = 14 << 20;
++        pool.lock().allocations[MemoryClass::Private.index()].push(big);
++        pool.give_back(mem);
++
++        let state = pool.lock();
++        assert_eq!(state.pool_idle_bytes(), 14 << 20);
++        assert_eq!(state.reuse.total_bytes(), 0);
++        assert_eq!(state.reuse.evicted_ready.len(), 2);
++        assert_eq!(pool.counters.gauges().block_reuse_bytes_held, 0);
++    }
 +}
--- 
-2.50.1 (Apple Git-155)
-

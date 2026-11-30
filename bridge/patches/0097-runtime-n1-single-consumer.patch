@@ -107,7 +107,7 @@ index 475cb17f5..7a8bd1e44 100644
      }
  
 diff --git a/crates/metal2vulkan-runtime/src/submit.rs b/crates/metal2vulkan-runtime/src/submit.rs
-index 91f9a3a59..3d8845402 100644
+index 91f9a3a59..15f373625 100644
 --- a/crates/metal2vulkan-runtime/src/submit.rs
 +++ b/crates/metal2vulkan-runtime/src/submit.rs
 @@ -191,6 +191,9 @@ pub(crate) struct Work {
@@ -128,7 +128,7 @@ index 91f9a3a59..3d8845402 100644
              changed: Condvar::new(),
              spans: Condvar::new(),
              keeping: AtomicBool::new(false),
-@@ -2355,10 +2359,49 @@ fn end(
+@@ -2355,10 +2359,46 @@ fn end(
  }
  
  /// The submit thread, until it is stopped.
@@ -169,25 +169,83 @@ index 91f9a3a59..3d8845402 100644
  pub(crate) fn run(core: Arc<Core>) {
      let work = &core.work;
 -    let mut state = work.lock();
-     loop {
+-    loop {
++    if !single_consumer_enabled() {
++        // Strictly unchanged baseline submit loop when METAL2VULKAN_SINGLE_CONSUMER is off.
++        let mut state = work.lock();
++        loop {
+         if state.lost() {
+             let submitted = state.progress;
+             let error = |pending: Option<&Pending>| CommandBufferError::DeviceLost {
+@@ -2406,12 +2446,79 @@ pub(crate) fn run(core: Arc<Core>) {
+             return;
+         }
+         while !state.dirty {
+-            state = work
+-                .changed
+-                .wait(state)
+-                .unwrap_or_else(PoisonError::into_inner);
++                state = work
++                    .changed
++                    .wait(state)
++                    .unwrap_or_else(PoisonError::into_inner);
++            }
++            state.dirty = false;
+         }
++    }
++    loop {
 +        let pass_guard = work
 +            .pass_lock
 +            .lock()
 +            .unwrap_or_else(PoisonError::into_inner);
 +        let mut state = work.lock();
-+        state.dirty = false;
-         if state.lost() {
-             let submitted = state.progress;
-             let error = |pending: Option<&Pending>| CommandBufferError::DeviceLost {
-@@ -2405,13 +2448,18 @@ pub(crate) fn run(core: Arc<Core>) {
-             core.done.stop(&core);
-             return;
-         }
--        while !state.dirty {
--            state = work
--                .changed
--                .wait(state)
--                .unwrap_or_else(PoisonError::into_inner);
+         state.dirty = false;
++        if state.lost() {
++            let submitted = state.progress;
++            let error = |pending: Option<&Pending>| CommandBufferError::DeviceLost {
++                in_flight: pending.is_some_and(|pending| (1..=submitted).contains(&pending.value)),
++            };
++            let mut ended = Vec::new();
++            for fifo in state.fifos.drain(..) {
++                // A group held never reached the GPU: its command buffers end as in flight only
++                // where an earlier segment of theirs did.
++                for (cb, pending, own) in fifo.group.into_iter().flat_map(|group| group.finished) {
++                    let error = own.unwrap_or_else(|| error(Some(&pending)));
++                    ended.push((cb, pending, Some(error)));
++                }
++                ended.extend(end(fifo.entries, error));
++            }
++            // Nothing more runs: the textures awaiting their home layout need none.
++            let uploads = state.drop_uploads();
++            drop(state);
++            for upload in uploads {
++                upload.retire(&core, times::OwnEnd::Unsent);
++            }
++            core.done.end_all(&core, ended);
++            state = work.lock();
++        } else {
++            state = pass(&core, state);
++        }
++        if state.stop {
++            let ended: Vec<Ended> = (state.fifos.drain(..))
++                .flat_map(|fifo| end(fifo.entries, |_| CommandBufferError::NotRun))
++                .collect();
++            let uploads = state.drop_uploads();
++            // The copy-ins not taken hold device copies, which hold the core.
++            let captured = state.changes.clear();
++            drop(state);
++            for upload in uploads {
++                upload.retire(&core, times::OwnEnd::Unsent);
++            }
++            for copy_in in captured {
++                copy_in.retire(&core, times::OwnEnd::Unsent);
++            }
++            core.done.end_all(&core, ended);
++            // The last command buffers this thread ends went to the completion thread first, so
++            // it retires them before it ends.
++            core.done.stop(&core);
++            return;
++        }
 +        let need_wait = !state.dirty && !state.lost() && !state.stop;
 +        drop(state);
 +        drop(pass_guard);
@@ -199,12 +257,11 @@ index 91f9a3a59..3d8845402 100644
 +                    .wait(wait_state)
 +                    .unwrap_or_else(PoisonError::into_inner);
 +            }
-         }
--        state.dirty = false;
++        }
      }
  }
  
-@@ -2978,3 +3026,17 @@ impl Upload {
+@@ -2978,3 +3085,17 @@ impl Upload {
          read
      }
  }

@@ -1,5 +1,5 @@
 diff --git a/crates/metal2vulkan-runtime/src/command.rs b/crates/metal2vulkan-runtime/src/command.rs
-index 17e48540c..2e17082b2 100644
+index 407ce1c37..35469903e 100644
 --- a/crates/metal2vulkan-runtime/src/command.rs
 +++ b/crates/metal2vulkan-runtime/src/command.rs
 @@ -277,6 +277,42 @@ impl Pushed {
@@ -45,7 +45,7 @@ index 17e48540c..2e17082b2 100644
  }
  
  /// What the GPU uses: the recorder, the segments, and the blocks kept until retirement.
-@@ -1510,6 +1546,16 @@ impl Building {
+@@ -1511,6 +1547,16 @@ impl Building {
          needed
      }
  
@@ -76,7 +76,7 @@ index 4697b04f4..5951d6b2d 100644
      /// no resolve's room.
      pub(crate) resolve: Option<Box<Resolve>>,
 diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
-index 7a8bd1e44..1467334a0 100644
+index 7a8bd1e44..0cad2c481 100644
 --- a/crates/metal2vulkan-runtime/src/render_encoder.rs
 +++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
 @@ -134,6 +134,33 @@ fn pass_fusion_enabled() -> bool {
@@ -188,7 +188,7 @@ index 7a8bd1e44..1467334a0 100644
  ) -> bool {
      if !enabled
          || cond.has_visibility
-@@ -319,7 +398,19 @@ pub(crate) fn can_fuse_pass_specs(
+@@ -319,7 +398,31 @@ pub(crate) fn can_fuse_pass_specs(
                  {
                      return false;
                  }
@@ -196,10 +196,22 @@ index 7a8bd1e44..1467334a0 100644
 +                let op_ok = if !v2 {
 +                    a.store == StoreAction::Store && b.load == LoadAction::Load
 +                } else {
-+                    match (a.store, b.load) {
-+                        (StoreAction::Store, LoadAction::Load | LoadAction::DontCare) => true,
-+                        (StoreAction::DontCare, LoadAction::DontCare) => true,
-+                        (StoreAction::Store | StoreAction::DontCare, LoadAction::Clear) => {
++                    // CRITICAL: The open dynamic rendering scope already recorded `a.store` in
++                    // `vkCmdBeginRendering`. An open `DONT_CARE` scope can discard output at
++                    // `vkCmdEndRendering`, so it may NEVER absorb a subsequent `Store` pass.
++                    match (a.store, b.load, b.store) {
++                        (
++                            StoreAction::Store,
++                            LoadAction::Load | LoadAction::DontCare,
++                            StoreAction::Store | StoreAction::DontCare,
++                        ) => true,
++                        (
++                            StoreAction::Store,
++                            LoadAction::Clear,
++                            StoreAction::Store | StoreAction::DontCare,
++                        ) => prev.layers == 1,
++                        (StoreAction::DontCare, LoadAction::DontCare, StoreAction::DontCare) => true,
++                        (StoreAction::DontCare, LoadAction::Clear, StoreAction::DontCare) => {
 +                            prev.layers == 1
 +                        }
 +                        _ => false,
@@ -209,7 +221,7 @@ index 7a8bd1e44..1467334a0 100644
                      return false;
                  }
                  if a.has_resolve
-@@ -1688,6 +1779,65 @@ fn begin_inner(
+@@ -1688,6 +1791,65 @@ fn begin_inner(
                  saved_barriers,
              );
              let command = deferred.command;
@@ -275,7 +287,7 @@ index 7a8bd1e44..1467334a0 100644
              return Ok(BeganRender {
                  pass,
                  command,
-@@ -3839,7 +3989,15 @@ impl RenderCommandEncoder {
+@@ -3839,7 +4001,15 @@ impl RenderCommandEncoder {
              // An execution's push bytes are its own: the next draw fills its own again.
              self.push_filled = !commands;
          }
@@ -292,7 +304,7 @@ index 7a8bd1e44..1467334a0 100644
          let emit_feedback = self
              .core
              .feedback_loop_dynamic
-@@ -3900,14 +4058,60 @@ impl RenderCommandEncoder {
+@@ -3900,14 +4070,60 @@ impl RenderCommandEncoder {
          // layout and the preprocess region, which holds the shape's bytes at their alignment,
          // until it retires (below).
          unsafe {
@@ -358,7 +370,7 @@ index 7a8bd1e44..1467334a0 100644
                  set_calls += 1;
              }
          }
-@@ -6449,3 +6653,103 @@ mod m47_opt_tests {
+@@ -6449,3 +6665,110 @@ mod m47_opt_tests {
          assert_eq!(m.entries[1].access, crate::obs3::ACCESS_READ | crate::obs3::ACCESS_WRITE);
      }
  }
@@ -432,11 +444,18 @@ index 7a8bd1e44..1467334a0 100644
 +        assert!(!can_fuse_pass_specs_with_mode(true, false, &p_store, &n_dc, &cond));
 +        assert!(!can_fuse_pass_specs_with_mode(true, false, &p_store, &n_clear, &cond));
 +
-+        // v2 accepts Store->DontCare, Store->Clear (layers=1), DontCare->DontCare, DontCare->Clear
++        let n_dc_dc = sample_spec(sample_att(LoadAction::DontCare, StoreAction::DontCare), 1);
++        let n_clear_dc = sample_spec(sample_att(LoadAction::Clear, StoreAction::DontCare), 1);
++
++        // v2 accepts Store->DontCare(Store), Store->Clear(Store, layers=1), DontCare->DontCare(DontCare), DontCare->Clear(DontCare, layers=1)
 +        assert!(can_fuse_pass_specs_with_mode(true, true, &p_store, &n_dc, &cond));
 +        assert!(can_fuse_pass_specs_with_mode(true, true, &p_store, &n_clear, &cond));
-+        assert!(can_fuse_pass_specs_with_mode(true, true, &p_dc, &n_dc, &cond));
-+        assert!(can_fuse_pass_specs_with_mode(true, true, &p_dc, &n_clear, &cond));
++        assert!(can_fuse_pass_specs_with_mode(true, true, &p_dc, &n_dc_dc, &cond));
++        assert!(can_fuse_pass_specs_with_mode(true, true, &p_dc, &n_clear_dc, &cond));
++
++        // Regression (#971 CRITICAL): open DontCare scope MUST NEVER absorb a subsequent Store pass (silent pixel loss!).
++        assert!(!can_fuse_pass_specs_with_mode(true, true, &p_dc, &n_dc, &cond));
++        assert!(!can_fuse_pass_specs_with_mode(true, true, &p_dc, &n_clear, &cond));
 +        // v2 strictly rejects DontCare->Load and multi-layer Clear
 +        assert!(!can_fuse_pass_specs_with_mode(true, true, &p_dc, &n_load, &cond));
 +        let p_multi = sample_spec(sample_att(LoadAction::Clear, StoreAction::Store), 2);

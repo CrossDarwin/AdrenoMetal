@@ -1,23 +1,8 @@
-From b08d927b1f4e24e16de9068a49b604e6fb0b7e89 Mon Sep 17 00:00:00 2001
-From: Jelly10086 <Oo40469600@outlook.com>
-Date: Tue, 1 Dec 2026 04:34:01 +0800
-Subject: [PATCH] runtime: N3 persistent per-CB and small-staging upload ring
-
----
- crates/metal2vulkan-runtime/src/command.rs  |   1 +
- crates/metal2vulkan-runtime/src/counters.rs |  47 ++
- crates/metal2vulkan-runtime/src/device.rs   |  41 +-
- crates/metal2vulkan-runtime/src/memory.rs   |  16 +-
- crates/metal2vulkan-runtime/src/ring.rs     | 650 +++++++++++++++++++-
- crates/metal2vulkan-runtime/src/staging.rs  |  15 +-
- crates/metal2vulkan-runtime/src/submit.rs   |  55 +-
- 7 files changed, 809 insertions(+), 16 deletions(-)
-
 diff --git a/crates/metal2vulkan-runtime/src/command.rs b/crates/metal2vulkan-runtime/src/command.rs
-index 2e438df2d..7238b48a3 100644
+index 17e48540c..407ce1c37 100644
 --- a/crates/metal2vulkan-runtime/src/command.rs
 +++ b/crates/metal2vulkan-runtime/src/command.rs
-@@ -1086,6 +1086,7 @@ impl Building {
+@@ -1088,6 +1088,7 @@ impl Building {
              let ready: Vec<vk::Semaphore> = self.presents.iter().map(|&(_, ready)| ready).collect();
              self.last().binary = ready;
              let end = self.stamps;
@@ -119,10 +104,10 @@ index b10004a09..2b69f40b7 100644
  
  #[cfg(test)]
 diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
-index a2068c59c..3b4f78a03 100644
+index 4243da020..fdaaa4cdd 100644
 --- a/crates/metal2vulkan-runtime/src/device.rs
 +++ b/crates/metal2vulkan-runtime/src/device.rs
-@@ -266,6 +266,11 @@ pub(crate) fn block_reuse_allowed_value(value: Option<&std::ffi::OsStr>) -> bool
+@@ -291,6 +291,11 @@ pub(crate) fn block_reuse_allowed_value(value: Option<&std::ffi::OsStr>) -> bool
      value == Some(std::ffi::OsStr::new("1"))
  }
  
@@ -134,7 +119,7 @@ index a2068c59c..3b4f78a03 100644
  pub(crate) fn parse_env_u64_default(value: Option<&std::ffi::OsStr>, default: u64) -> u64 {
      value
          .and_then(|v| v.to_str())
-@@ -432,6 +437,8 @@ pub(crate) struct Core {
+@@ -457,6 +462,8 @@ pub(crate) struct Core {
      pub(crate) limits: EncoderLimits,
      /// The parameter ring.
      pub(crate) ring: Ring,
@@ -143,7 +128,7 @@ index a2068c59c..3b4f78a03 100644
      /// The device's own ranges a shader reaches by device address, live and lately freed, for a
      /// lost device's fault report.
      pub(crate) spans: crate::fault::Spans,
-@@ -856,6 +863,7 @@ impl Device {
+@@ -881,6 +888,7 @@ impl Device {
          answer(&mut properties.properties.limits);
          let max_allocations = properties.properties.limits.max_memory_allocation_count;
          let granularity = properties.properties.limits.buffer_image_granularity;
@@ -151,7 +136,7 @@ index a2068c59c..3b4f78a03 100644
          let counters = Counters::new();
          counters.set_fb_inpass_enabled(fb_inpass);
          let caches = Caches::new(
-@@ -963,6 +971,30 @@ impl Device {
+@@ -988,6 +996,30 @@ impl Device {
              })
              .fold(0, |bits, (index, _)| bits | 1 << index);
  
@@ -182,7 +167,7 @@ index a2068c59c..3b4f78a03 100644
          let work = Work::new();
          let alignment = memory::buffer_alignment(&device);
          let reserve_idle_ns = parse_env_u64_default(
-@@ -1075,6 +1107,7 @@ impl Device {
+@@ -1100,6 +1132,7 @@ impl Device {
              copied_overs: AtomicUsize::new(0),
              limits,
              ring: Ring::new(),
@@ -190,7 +175,7 @@ index a2068c59c..3b4f78a03 100644
              spans: crate::fault::Spans::default(),
              obs3_cpu_tags: crate::obs3::Obs3CpuTagRegistry::default(),
              ids: Ids::new(),
-@@ -2039,8 +2072,12 @@ impl Drop for Core {
+@@ -2064,8 +2097,12 @@ impl Drop for Core {
          self.occlusion.destroy(&self.device, &self.counters);
          // SAFETY: the device is idle, and nothing records any more.
          unsafe { self.own.destroy(self) };
@@ -204,7 +189,7 @@ index a2068c59c..3b4f78a03 100644
          let filler = self.filler.take();
          // SAFETY: the device is idle, and nothing made from it is left but these objects.
          let zero_source = unsafe {
-@@ -2055,7 +2092,7 @@ impl Drop for Core {
+@@ -2080,7 +2117,7 @@ impl Drop for Core {
          // where the block-maker thread made them, every gauge reads zero only when the teardown
          // has made its last Vulkan call, so a consumer whose last handle dropped in a handler can
          // wait for that before it exits.
@@ -214,10 +199,10 @@ index a2068c59c..3b4f78a03 100644
          }
      }
 diff --git a/crates/metal2vulkan-runtime/src/memory.rs b/crates/metal2vulkan-runtime/src/memory.rs
-index f1ebe7d64..a10b3674d 100644
+index 99eaa8b19..6d1d77092 100644
 --- a/crates/metal2vulkan-runtime/src/memory.rs
 +++ b/crates/metal2vulkan-runtime/src/memory.rs
-@@ -3620,8 +3620,11 @@ impl Core {
+@@ -3674,8 +3674,11 @@ impl Core {
      /// enabled) so `m2v-blocks` releases them safely via `Wait::over` -> `BlockMappings::unmap` ->
      /// `vkFreeMemory`.
      pub(crate) fn release_kept_memory(&self) -> usize {
@@ -231,7 +216,7 @@ index f1ebe7d64..a10b3674d 100644
              return 0;
          }
          // Strict lock order: drain empty PlaceBlocks off Pool::state first so returned blocks
-@@ -3654,7 +3657,14 @@ impl Core {
+@@ -3708,7 +3711,14 @@ impl Core {
          for class in MemoryClass::ALL {
              self.pool.settle(&mut state, class);
          }
@@ -248,7 +233,7 @@ index f1ebe7d64..a10b3674d 100644
      }
  }
 diff --git a/crates/metal2vulkan-runtime/src/ring.rs b/crates/metal2vulkan-runtime/src/ring.rs
-index b95dfd78f..562d4807f 100644
+index b95dfd78f..bfc5ebc77 100644
 --- a/crates/metal2vulkan-runtime/src/ring.rs
 +++ b/crates/metal2vulkan-runtime/src/ring.rs
 @@ -36,13 +36,14 @@
@@ -307,7 +292,7 @@ index b95dfd78f..562d4807f 100644
          let start = self.used.next_multiple_of(ALIGN);
          let chunk = match self.chunks.last() {
              Some(chunk) if start + len <= CHUNK => {
-@@ -456,10 +472,632 @@ impl Writes {
+@@ -456,10 +472,678 @@ impl Writes {
          })
      }
  
@@ -402,6 +387,9 @@ index b95dfd78f..562d4807f 100644
 +pub(crate) struct UploadRingArena {
 +    capacity: u64,
 +    max_write: u64,
++    /// Minimum span alignment and reserved-size granularity (`1` when coherent,
++    /// `non_coherent_atom_size` when `!coherent` so adjacent spans never share an atom).
++    granularity: u64,
 +    head: u64,
 +    spans: VecDeque<UploadSpan>,
 +    front_id: u64,
@@ -409,9 +397,14 @@ index b95dfd78f..562d4807f 100644
 +
 +impl UploadRingArena {
 +    pub(crate) fn new(capacity: u64, max_write: u64) -> Self {
++        Self::new_with_granularity(capacity, max_write, 1)
++    }
++
++    pub(crate) fn new_with_granularity(capacity: u64, max_write: u64, granularity: u64) -> Self {
 +        Self {
 +            capacity,
 +            max_write: max_write.min(capacity),
++            granularity: granularity.max(1),
 +            head: 0,
 +            spans: VecDeque::new(),
 +            front_id: 0,
@@ -453,29 +446,34 @@ index b95dfd78f..562d4807f 100644
 +        if req > self.max_write || req > self.capacity {
 +            return None;
 +        }
-+        let align = align.max(ALIGN);
++        let gran = self.granularity.max(1);
++        let eff_align = align.max(ALIGN).max(gran);
++        let reserved = req.checked_next_multiple_of(gran)?;
++        if reserved > self.capacity {
++            return None;
++        }
 +        let (start, wrapped) = match self.spans.front().map(|s| s.start) {
 +            None => (0, false),
 +            Some(tail) if self.head > tail => {
-+                let after = self.head.next_multiple_of(align);
-+                if after.checked_add(req).is_some_and(|e| e <= self.capacity) {
++                let after = self.head.checked_next_multiple_of(eff_align)?;
++                if after.checked_add(reserved).is_some_and(|e| e <= self.capacity) {
 +                    (after, false)
-+                } else if req <= tail {
++                } else if reserved <= tail {
 +                    (0, true)
 +                } else {
 +                    return None;
 +                }
 +            }
 +            Some(tail) => {
-+                let after = self.head.next_multiple_of(align);
-+                if after.checked_add(req).is_some_and(|e| e <= tail) {
++                let after = self.head.checked_next_multiple_of(eff_align)?;
++                if after.checked_add(reserved).is_some_and(|e| e <= tail) {
 +                    (after, false)
 +                } else {
 +                    return None;
 +                }
 +            }
 +        };
-+        let end = start + req;
++        let end = start + reserved;
 +        let id = self.front_id + self.spans.len() as u64;
 +        self.spans.push_back(UploadSpan {
 +            start,
@@ -585,7 +583,11 @@ index b95dfd78f..562d4807f 100644
 +            coherent,
 +            non_coherent_atom_size: atom,
 +            state: Mutex::new(UploadRingState {
-+                arena: UploadRingArena::new(capacity, config.max_write),
++                arena: UploadRingArena::new_with_granularity(
++                    capacity,
++                    config.max_write,
++                    if coherent { 1 } else { atom },
++                ),
 +                backing: None,
 +            }),
 +        })
@@ -940,6 +942,35 @@ index b95dfd78f..562d4807f 100644
 +        // Empty input produces empty flush list.
 +        assert!(flush_ranges_for(&[], 1024, 64).is_empty());
 +    }
++
++    #[test]
++    fn n3_upload_ring_non_coherent_spans_never_share_atom() {
++        // Non-coherent atom_size = 64, ring capacity = 256:
++        // Every span must start AND reserve length aligned to max(ALIGN, 64) so an in-flight
++        // GPU-read span and a CPU-written/flushed span never share a non-coherent cache atom.
++        let mut arena = UploadRingArena::new_with_granularity(256, 256, 64);
++        let (s1, off1, w1) = arena.alloc(16, 16, 0).unwrap();
++        let (s2, off2, w2) = arena.alloc(20, 16, 0).unwrap();
++        let (s3, off3, w3) = arena.alloc(65, 16, 0).unwrap();
++        assert_eq!((off1, w1), (0, false));
++        assert_eq!((off2, w2), (64, false));
++        assert_eq!((off3, w3), (128, false));
++        assert_eq!(arena.head, 256); // 65 rounded up to 128 -> [128..256)
++
++        // Ring is full: 16 bytes cannot fit without sharing an atom with s1 -> None.
++        assert!(arena.alloc(16, 16, 0).is_none());
++
++        // Retire s1 ([0..64)) -> 64 bytes free at front.
++        arena.mark_fence(s1, 1);
++        arena.mark_fence(s2, 2);
++        arena.mark_fence(s3, 3);
++        // 65 bytes needs 128 reserved > tail(64) -> must NOT wrap over s2's atom!
++        assert!(arena.alloc(65, 16, 1).is_none());
++        // 24 bytes needs 64 reserved <= tail(64) -> wraps cleanly to [0..64), strictly disjoint from s2 at 64.
++        let (_, off4, w4) = arena.alloc(24, 16, 1).unwrap();
++        assert_eq!((off4, w4), (0, true));
++        assert_eq!(arena.head, 64);
++    }
 +}
 diff --git a/crates/metal2vulkan-runtime/src/staging.rs b/crates/metal2vulkan-runtime/src/staging.rs
 index 82fbc6dd2..a2f371780 100644
@@ -989,10 +1020,10 @@ index 82fbc6dd2..a2f371780 100644
          }
      }
 diff --git a/crates/metal2vulkan-runtime/src/submit.rs b/crates/metal2vulkan-runtime/src/submit.rs
-index 91f9a3a59..a2b937651 100644
+index 15f373625..d1eb76830 100644
 --- a/crates/metal2vulkan-runtime/src/submit.rs
 +++ b/crates/metal2vulkan-runtime/src/submit.rs
-@@ -318,6 +318,8 @@ pub(crate) struct Upload {
+@@ -321,6 +321,8 @@ pub(crate) struct Upload {
      /// The staging region's spans its copies use, and their bytes.
      spans: Vec<u64>,
      span_bytes: u64,
@@ -1001,7 +1032,7 @@ index 91f9a3a59..a2b937651 100644
      /// Where a surface waits for the moves this upload records ([`Work::ready_point`]): set to
      /// the progress value of the submission that takes it, 0 until then.
      ready: Option<Arc<AtomicU64>>,
-@@ -386,6 +388,7 @@ impl Upload {
+@@ -389,6 +391,7 @@ impl Upload {
                  staging: 0,
                  spans: Vec::new(),
                  span_bytes: 0,
@@ -1009,7 +1040,7 @@ index 91f9a3a59..a2b937651 100644
                  ready: None,
                  homes: Vec::new(),
                  prune_at: HOMES_PRUNE,
-@@ -815,8 +818,14 @@ impl Work {
+@@ -819,8 +822,14 @@ impl Work {
              record(device, upload.command)
          });
          if recorded.is_err() {
@@ -1026,7 +1057,7 @@ index 91f9a3a59..a2b937651 100644
              }
          }
          recorded
-@@ -984,6 +993,17 @@ impl Work {
+@@ -988,6 +997,17 @@ impl Work {
                  let spans: u64 = state.unsent().map(|upload| upload.span_bytes).sum();
                  half = spans >= REGION_LEN / 2;
              }
@@ -1044,7 +1075,7 @@ index 91f9a3a59..a2b937651 100644
              Some(Stage::Own(staging)) => upload.held.push(Held::Staging(Arc::clone(staging))),
              None => {}
          }
-@@ -1012,6 +1032,26 @@ impl Work {
+@@ -1016,6 +1036,26 @@ impl Work {
      /// [`Error::Vulkan`] with `VK_ERROR_DEVICE_LOST` where the device is lost while the call
      /// waits.
      pub(crate) fn stage(&self, core: &Arc<Core>, len: u64, read: bool) -> Result<Stage, Error> {
@@ -1071,7 +1102,7 @@ index 91f9a3a59..a2b937651 100644
          if len > REGION_LEN {
              if self.lock().closed {
                  return Err(Error::Quiesced);
-@@ -1576,6 +1616,11 @@ impl WorkState {
+@@ -1580,6 +1620,11 @@ impl WorkState {
                      region.ring.set(number, At::Submitted(value));
                  }
              }
@@ -1083,7 +1114,7 @@ index 91f9a3a59..a2b937651 100644
              for image in upload.homes.drain(..).filter_map(|home| home.upgrade()) {
                  // One an upload copied to or from was moved before its copy, and is held.
                  if let Some(homing) = image.homing() {
-@@ -2144,6 +2189,7 @@ impl WorkState {
+@@ -2148,6 +2193,7 @@ impl WorkState {
              pending.value = value;
              if error.is_none() {
                  pending.gpu.fences.submitted(value);
@@ -1091,7 +1122,7 @@ index 91f9a3a59..a2b937651 100644
              }
          }
          (self.carried).extend((batch.finished.iter()).map(|(_, pending, _)| (pending.seq, value)));
-@@ -2973,6 +3019,11 @@ impl Upload {
+@@ -3080,6 +3126,11 @@ impl Upload {
      /// submission completed, or ended at a loss, or where it never went. Answers its two
      /// timestamps where it completed and both read.
      pub(crate) fn retire(self, core: &Core, end: times::OwnEnd) -> Option<(u64, u64)> {
@@ -1103,6 +1134,3 @@ index 91f9a3a59..a2b937651 100644
          let read = times::retire_own(core, self.stamps, end);
          core.recorders.give_back(core, self.recorder);
          read
--- 
-2.50.1 (Apple Git-155)
-

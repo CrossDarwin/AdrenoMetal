@@ -3752,14 +3752,28 @@ const _: () = {
     assert!(std::mem::offset_of!(NmbBatchCmd, f) == 44);
 };
 
+#[cfg(test)]
 fn validate_render_batch(
     version: u32,
     cmds: &[NmbBatchCmd],
     arena_ptr_non_null: bool,
     arena_len: usize,
 ) -> Result<(), (u32, String)> {
+    validate_render_batch_with_arena(version, cmds, arena_ptr_non_null, arena_len, None)
+}
+
+fn validate_render_batch_with_arena(
+    version: u32,
+    cmds: &[NmbBatchCmd],
+    arena_ptr_non_null: bool,
+    arena_len: usize,
+    arena_slice: Option<&[u8]>,
+) -> Result<(), (u32, String)> {
     if version != NMB_BATCH_VERSION {
         return Err((0, format!("unsupported render batch version {version}")));
+    }
+    if !arena_ptr_non_null && arena_len > 0 {
+        return Err((0, format!("null render batch arena with nonzero length {arena_len}")));
     }
     let arena_len_u64 = arena_len as u64;
     for (idx, cmd) in cmds.iter().enumerate() {
@@ -3771,8 +3785,8 @@ fn validate_render_batch(
             if end > arena_len_u64 {
                 return Err((i, format!("render batch op {i}: arena range {off}+{len} exceeds {arena_len}")));
             }
-            if len > 0 && !arena_ptr_non_null {
-                return Err((i, format!("render batch op {i}: null arena with nonzero length {len}")));
+            if (len > 0 || off > 0) && !arena_ptr_non_null {
+                return Err((i, format!("render batch op {i}: null arena with range {off}+{len}")));
             }
             Ok(())
         };
@@ -3812,12 +3826,20 @@ fn validate_render_batch(
             | NMB_BATCH_OP_SET_BUFFER_OFFSET
             | NMB_BATCH_OP_SET_TEXTURE
             | NMB_BATCH_OP_SET_SAMPLER
-            | NMB_BATCH_OP_SET_RASTER
             | NMB_BATCH_OP_SET_STENCIL_REF
             | NMB_BATCH_OP_SET_BLEND_COLOR
-            | NMB_BATCH_OP_SET_DEPTH_BIAS
-            | NMB_BATCH_OP_SET_DEPTH_CLIP
-            | NMB_BATCH_OP_DRAW => {}
+            | NMB_BATCH_OP_SET_DEPTH_BIAS => {}
+            NMB_BATCH_OP_SET_RASTER => {
+                raw::<CullMode>(cmd.a, "cull mode").map_err(|m| (i, format!("render batch op {i}: {m}")))?;
+                raw::<Winding>(cmd.b, "winding").map_err(|m| (i, format!("render batch op {i}: {m}")))?;
+                raw::<TriangleFillMode>(cmd.c as u64, "fill mode").map_err(|m| (i, format!("render batch op {i}: {m}")))?;
+            }
+            NMB_BATCH_OP_SET_DEPTH_CLIP => {
+                raw::<DepthClipMode>(cmd.a, "depth clip mode").map_err(|m| (i, format!("render batch op {i}: {m}")))?;
+            }
+            NMB_BATCH_OP_DRAW => {
+                raw::<PrimitiveType>(cmd.a, "primitive").map_err(|m| (i, format!("render batch op {i}: {m}")))?;
+            }
             NMB_BATCH_OP_SET_BYTES => {
                 if cmd.c > NMB_BATCH_MAX_BYTES_LEN {
                     return Err((i, format!("render batch op {i}: setBytes length {} exceeds {}", cmd.c, NMB_BATCH_MAX_BYTES_LEN)));
@@ -3835,11 +3857,22 @@ fn validate_render_batch(
                     return Err((i, format!("render batch op {i}: scissor payload length {} != 32", cmd.c)));
                 }
                 check_arena(cmd.a, 32)?;
+                if let Some(bytes) = arena_slice {
+                    let off = cmd.a as usize;
+                    let raw_bytes = &bytes[off..off + 32];
+                    let mut vals = [0u64; 4];
+                    for (k, slot) in vals.iter_mut().enumerate() {
+                        *slot = u64::from_ne_bytes(raw_bytes[k * 8..(k + 1) * 8].try_into().unwrap());
+                    }
+                    scissor(&vals).map_err(|m| (i, format!("render batch op {i}: {m}")))?;
+                }
             }
             NMB_BATCH_OP_DRAW_INDEXED => {
                 if cmd.handle.is_null() {
                     return Err((i, format!("render batch op {i}: null index buffer")));
                 }
+                raw::<PrimitiveType>(cmd.a, "primitive").map_err(|m| (i, format!("render batch op {i}: {m}")))?;
+                raw::<IndexType>(cmd.index as u64, "index type").map_err(|m| (i, format!("render batch op {i}: {m}")))?;
             }
             other => {
                 return Err((i, format!("render batch op {i}: unknown opcode {other}")));
@@ -4093,21 +4126,24 @@ pub unsafe extern "C" fn nmb_render_encode_batch(
         if cmds.is_null() {
             return Err("null render batch commands".into());
         }
+        if arena.is_null() && arena_len > 0 {
+            return Err(format!("null render batch arena with nonzero length {arena_len}"));
+        }
         // SAFETY: caller contract guarantees `count` initialized records.
         let slice = unsafe { std::slice::from_raw_parts(cmds, count as usize) };
-        if let Err((idx, msg)) = validate_render_batch(version, slice, !arena.is_null(), arena_len) {
+        let arena_slice: &[u8] = if arena_len == 0 {
+            &[]
+        } else {
+            // SAFETY: non-null checked above; caller contract guarantees `arena_len` readable bytes.
+            unsafe { std::slice::from_raw_parts(arena, arena_len) }
+        };
+        if let Err((idx, msg)) = validate_render_batch_with_arena(version, slice, !arena.is_null(), arena_len, Some(arena_slice)) {
             if !first_failed.is_null() {
                 // SAFETY: caller provides writable out-param.
                 unsafe { *first_failed = idx };
             }
             return Err(msg);
         }
-        let arena_slice: &[u8] = if arena_len == 0 || arena.is_null() {
-            &[]
-        } else {
-            // SAFETY: caller contract guarantees `arena_len` readable bytes.
-            unsafe { std::slice::from_raw_parts(arena, arena_len) }
-        };
         let mut failures: u32 = 0;
         let mut first_err: Option<(u32, String)> = None;
         for (idx, cmd) in slice.iter().enumerate() {
@@ -4191,6 +4227,34 @@ mod render_batch_abi_tests {
         bad_seed.stage = 2;
         bad_seed.flags = NMB_BATCH_FLAG_SURFACE_SEED;
         assert_eq!(validate_render_batch(1, &[bad_seed], false, 0).unwrap_err().0, 0);
+
+        // Regression (#971): null arena with nonzero arena_len + zero-len nonzero-offset SET_BYTES must fail pre-validation.
+        let mut null_arena_bytes = zero_cmd(NMB_BATCH_OP_SET_BYTES);
+        null_arena_bytes.stage = 1;
+        null_arena_bytes.a = 16;
+        null_arena_bytes.c = 0;
+        assert_eq!(validate_render_batch(1, &[null_arena_bytes], false, 64).unwrap_err().0, 0);
+
+        // Regression (#971): invalid enum conversions (PrimitiveType / IndexType / CullMode / DepthClipMode)
+        // must fail pre-validation at the offending op index before any earlier op executes.
+        let valid_stencil = zero_cmd(NMB_BATCH_OP_SET_STENCIL_REF);
+        let mut bad_prim = zero_cmd(NMB_BATCH_OP_DRAW);
+        bad_prim.a = 999;
+        assert_eq!(validate_render_batch(1, &[valid_stencil, bad_prim], false, 0).unwrap_err().0, 1);
+
+        let mut bad_idx_type = zero_cmd(NMB_BATCH_OP_DRAW_INDEXED);
+        bad_idx_type.handle = 0x1000 as *const c_void;
+        bad_idx_type.a = 3; // Triangle
+        bad_idx_type.index = 77; // invalid IndexType
+        assert_eq!(validate_render_batch(1, &[valid_stencil, bad_idx_type], false, 0).unwrap_err().0, 1);
+
+        let mut bad_raster = zero_cmd(NMB_BATCH_OP_SET_RASTER);
+        bad_raster.a = 99; // invalid CullMode
+        assert_eq!(validate_render_batch(1, &[valid_stencil, bad_raster], false, 0).unwrap_err().0, 1);
+
+        let mut bad_clip = zero_cmd(NMB_BATCH_OP_SET_DEPTH_CLIP);
+        bad_clip.a = 99; // invalid DepthClipMode
+        assert_eq!(validate_render_batch(1, &[valid_stencil, bad_clip], false, 0).unwrap_err().0, 1);
 
         // Null encoder and bad version through FFI return non-zero without touching null pointers.
         let mut failed = 99u32;
