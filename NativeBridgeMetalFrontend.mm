@@ -2505,6 +2505,12 @@ static void dumpSurfacesOnce(NSSet *textures,NSSet *owners) {
 @end
 
 @interface NBCommandBuffer : NBObject {
+@private
+ // Consumers may hold @synchronized(commandBuffer) across a completion wait.
+ // Scheduling, completion and surface retirement must not acquire that monitor.
+ std::mutex _callbackLock;
+ std::mutex _surfaceUseLock;
+ std::atomic<bool> _schedulingDelivered;
 @public
  EncodedWork encodedWork;   // the command buffer's single encoder thread, not global counter deltas
  uint64_t createdUs;
@@ -2535,7 +2541,7 @@ static void dumpSurfacesOnce(NSSet *textures,NSSet *owners) {
 - (void)watchTexture:(NBTexture *)texture;
 @property(nonatomic,strong) dispatch_group_t handlers;
 @property(nonatomic,strong) dispatch_group_t schedulingHandlers;
-@property(nonatomic) BOOL schedulingDelivered,completionDelivered;
+@property(nonatomic) BOOL completionDelivered;
 // NATIVE_METAL_DUMP_CB: the textures this command buffer wrote, met while it was encoded (dumpTargets), the render pass's attachments
 // waiting for their encoder (dumpPending), how many passes and kernels it encoded so far, and whether it is the plugin's own readback.
 @property(nonatomic,strong) NSMutableArray *dumpTargets,*dumpPending;
@@ -4623,16 +4629,15 @@ static void initOnce() {
 // IOGPUMetalCommandBuffer's userDictionary: a mutable dictionary per command buffer, which MPS keeps its per-buffer state in (nil lost it).
 static char kUserDictionaryKey;
 - (id)userDictionary {
- @synchronized(self) {
-  NSMutableDictionary *dictionary=objc_getAssociatedObject(self,&kUserDictionaryKey);
-  if(!dictionary){dictionary=[NSMutableDictionary dictionary];objc_setAssociatedObject(self,&kUserDictionaryKey,dictionary,OBJC_ASSOCIATION_RETAIN_NONATOMIC);}
-  return dictionary;
- }
+ std::lock_guard<std::mutex> lock(_callbackLock);
+ NSMutableDictionary *dictionary=objc_getAssociatedObject(self,&kUserDictionaryKey);
+ if(!dictionary){dictionary=[NSMutableDictionary dictionary];objc_setAssociatedObject(self,&kUserDictionaryKey,dictionary,OBJC_ASSOCIATION_RETAIN_NONATOMIC);}
+ return dictionary;
 }
 // iPadOS 27: QuartzCore names the tasks a command buffer works for (GPU time attribution), on every buffer; there is no such accounting here.
 - (void)setResponsibleTaskIDs:(const void *)ids count:(NSUInteger)count {(void)ids;(void)count;}
 - (instancetype)init {
- if((self=[super init])){_scheduledHandlers=[NSMutableArray array];_completedHandlers=[NSMutableArray array];_surfaces=[NSMutableSet set];_resourceOwners=[NSMutableSet set];_handlers=dispatch_group_create();_schedulingHandlers=dispatch_group_create();}
+ if((self=[super init])){_schedulingDelivered=false;_scheduledHandlers=[NSMutableArray array];_completedHandlers=[NSMutableArray array];_surfaces=[NSMutableSet set];_resourceOwners=[NSMutableSet set];_handlers=dispatch_group_create();_schedulingHandlers=dispatch_group_create();}
  if(self){traceNumber=++gFrameNumber;createdUs=nowUs();createCpu=threadCpuUs();createTid=threadIdLow();earlyEligible=onRenderServerThread();if(earlyEligible){pthread_t none=nullptr;gEncodeReference.compare_exchange_strong(none,pthread_self());traceThread(1);}frontStage(traceNumber,0,1);}
  if(self && cpuProfOn()) {
   _cpuProf.active=true;
@@ -4665,7 +4670,7 @@ static char kUserDictionaryKey;
    if(s) {
     IOSurfaceIncrementUseCount(s);
     CFRetain(s);
-    @synchronized(self){_countedSurfaces.push_back(s);}
+    {std::lock_guard<std::mutex> lock(_surfaceUseLock);_countedSurfaces.push_back(s);}
    }
   }
   if([(NBObject *)resource purgeHold:YES])noteLateUse();
@@ -4682,7 +4687,7 @@ static char kUserDictionaryKey;
  for(NBObject *resource in _resourceOwners)[resource purgeHold:NO];
  [_resourceOwners removeAllObjects];
  std::vector<IOSurfaceRef> releaseSurfaces;
- @synchronized(self){releaseSurfaces.swap(_countedSurfaces);}
+ {std::lock_guard<std::mutex> lock(_surfaceUseLock);releaseSurfaces.swap(_countedSurfaces);}
  for(IOSurfaceRef s : releaseSurfaces){IOSurfaceDecrementUseCount(s);CFRelease(s);}
 }
 - (void)watchTexture:(NBTexture *)texture {
@@ -5017,7 +5022,8 @@ static char kUserDictionaryKey;
  if(!block)return;
  MTLCommandBufferHandler copy=[block copy];
  bool already=false;
- @synchronized(self){
+ {
+  std::lock_guard<std::mutex> lock(_callbackLock);
   if(_schedulingDelivered)already=true;
   else [_scheduledHandlers addObject:copy];
  }
@@ -5027,7 +5033,8 @@ static char kUserDictionaryKey;
  if(!block)return;
  MTLCommandBufferHandler copy=[block copy];
  bool already=false;
- @synchronized(self){
+ {
+  std::lock_guard<std::mutex> lock(_callbackLock);
   if(_completionDelivered)already=true;
   else [_completedHandlers addObject:copy];
  }
@@ -5066,7 +5073,8 @@ static char kUserDictionaryKey;
  }
  NSArray *handlers=nil;
  bool leave=false;
- @synchronized(self){
+ {
+  std::lock_guard<std::mutex> lock(_callbackLock);
   if(!_schedulingDelivered){_schedulingDelivered=YES;leave=true;handlers=[_scheduledHandlers copy];[_scheduledHandlers removeAllObjects];}
  }
  // Run on the runtime's scheduled-handler thread, preserving its ordering and own-wait
@@ -5123,7 +5131,8 @@ static char kUserDictionaryKey;
  NSArray *scheduledHandlers=nil;
  bool leaveScheduling=false;
  NSArray *completedHandlers;
- @synchronized(self){
+ {
+  std::lock_guard<std::mutex> lock(_callbackLock);
   // Metal guarantees scheduled handlers run (ordered before completed handlers) even when a command buffer
   // fails with MTLCommandBufferStatusError: ANGLE Metal (Electron/QQ) advances mScheduledSerial inside
   // addScheduledHandler: and blocks EGL_ClientWaitSyncKHR on it.
@@ -5263,7 +5272,7 @@ static char kUserDictionaryKey;
 - (void)fireEarly {
  if(!earlyEligible || encodedWork.passes==0 || !earlyOn())return;
  NSArray *handlers;
- @synchronized(self){handlers=[_completedHandlers copy];[_completedHandlers removeAllObjects];}
+ {std::lock_guard<std::mutex> lock(_callbackLock);handlers=[_completedHandlers copy];[_completedHandlers removeAllObjects];}
  if(!handlers.count)return;
  dispatch_queue_t queue=_queue.completionQueue?:dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE,0);
  dispatch_async(queue,^{for(MTLCommandBufferHandler block in handlers)block((id<MTLCommandBuffer>)self);});
