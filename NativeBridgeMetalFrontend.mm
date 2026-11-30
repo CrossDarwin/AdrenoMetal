@@ -1558,7 +1558,56 @@ static NBBuffer *surfaceBuffer(IOSurfaceRef surface,void *base,size_t bytes) {
  NBBuffer *buffer=key?[gSurfaceImports objectForKey:key]:nil;
  if(buffer){if(key)holdImport(value.identity,value.address,value.bytes,buffer,gone);return buffer;}
  // The surface keeps its CPU mapping (the imported pages) until the import is freed.
+ // N3: push full 15-field identity key for Turnip TU_DARWIN_IMPORT_REUSE=1 (no-op when disabled/unavailable).
+ struct TuDarwinImportKeyLocal {
+  uint32_t version,access;
+  uint64_t backing_gen,object_id,offset,length;
+  uint32_t plane,pixel_format,bytes_per_row,width,height;
+  uint64_t tiling_modifier;
+  uint32_t compression,owner_pid;
+  uint64_t asid_or_device,aba_epoch;
+ };
+ static void (*importCtxPush)(const void *,void *,void (*)(void *),void (*)(void *));
+ static void (*importCtxPop)(void);
+ static dispatch_once_t importCtxOnce;
+ static std::atomic<uint64_t> gImportAbaEpoch{1};
+ auto importReuseEnvOn=[]() -> bool {
+  static int c=-1; int v=__atomic_load_n(&c,__ATOMIC_RELAXED);
+  if(__builtin_expect(v<0,0)){const char *e=getenv("TU_DARWIN_IMPORT_REUSE");v=(e&&strcmp(e,"1")==0)?1:0;__atomic_store_n(&c,v,__ATOMIC_RELAXED);}
+  return v!=0;
+ };
+ bool pushedImportCtx=false;
+ if(importReuseEnvOn()) {
+  dispatch_once(&importCtxOnce,^{
+   if(!gLoaderPath.empty()) {
+    if(void *turnip=dlopen(gLoaderPath.c_str(),RTLD_NOW|RTLD_NOLOAD)) {
+     importCtxPush=(void (*)(const void *,void *,void (*)(void *),void (*)(void *)))dlsym(turnip,"tu_darwin_import_context_push");
+     importCtxPop=(void (*)(void))dlsym(turnip,"tu_darwin_import_context_pop");
+    }
+   }
+  });
+  if(importCtxPush && importCtxPop) {
+   TuDarwinImportKeyLocal ik{};
+   ik.version=1;ik.access=3;
+   ik.backing_gen=((uint64_t)IOSurfaceGetSeed(surface)<<32) | ((uint64_t)IOSurfaceGetID(surface)&0xffffffffull) | 1ull;
+   ik.object_id=IOSurfaceGetID(surface);
+   ik.offset=0;ik.length=bytes;
+   ik.plane=0;ik.pixel_format=IOSurfaceGetPixelFormat(surface);
+   ik.bytes_per_row=(uint32_t)IOSurfaceGetBytesPerRow(surface);
+   ik.width=(uint32_t)IOSurfaceGetWidth(surface);
+   ik.height=(uint32_t)IOSurfaceGetHeight(surface);
+   ik.tiling_modifier=0;ik.compression=0;
+   ik.owner_pid=(uint32_t)getpid();
+   ik.asid_or_device=(uint64_t)(uintptr_t)gDevice;
+   ik.aba_epoch=gImportAbaEpoch.load(std::memory_order_relaxed);
+   auto retainSurf=[](void *p){if(p)CFRetain((CFTypeRef)p);};
+   auto releaseSurf=[](void *p){if(p)CFRelease((CFTypeRef)p);};
+   importCtxPush(&ik,(void *)surface,retainSurf,releaseSurf);
+   pushedImportCtx=true;
+  }
+ }
  NmbBuffer *handle=nmb_buffer_new_no_copy_releasing(gDevice,base,bytes,MTLResourceStorageModeShared,releaseSurface,(void *)CFRetain(surface));
+ if(pushedImportCtx)importCtxPop();
  if(!handle){CFRelease(surface);NBLOG(@"native-metal: surface import refused: %@",lastError());return nil;}
  // M4.8 P0-B1: register live IOSurfaceGetSeed reader; surface is retained until releaseSurface runs
  // strictly after m2v unregisters the VkDeviceMemory in free_own().
