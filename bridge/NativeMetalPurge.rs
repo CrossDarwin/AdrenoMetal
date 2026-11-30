@@ -4,8 +4,9 @@
 //! Idle Volatile or Empty buffers, textures and heaps can be released and recreated from
 //! their recipes. Frontend handles stay stable. Command holds, views and child resources
 //! prevent discards; handing out a CPU pointer or GPU address pins the placement.
-//! Pressure signals discard eligible resources immediately. Age sweeps use the runtime's
-//! 250 ms idle clock. A discarded resource answers Empty, including after its recreation.
+//! Pressure signals discard eligible resources immediately. Age sweeps default to 5000 ms
+//! (overridable via `NATIVE_METAL_PURGE_AGE_MS`, clamped to 50..=300000 ms). A discarded
+//! resource answers Empty, including after its recreation.
 //! `NATIVE_METAL_PURGE=0` retains resource state without discarding allocations.
 
 use metal2vulkan_runtime::Device;
@@ -80,9 +81,21 @@ impl Purge {
         Arc::new(Purge { device: device.clone(), on: purge_on(), listed: Mutex::new(Vec::new()), counts: Counts::default(), start: Instant::now() })
     }
 
-    /// The runtime's 250 ms idle clock also bounds the consumer's volatile placements.
+    /// Idle age before a Volatile or Empty resource is discarded without memory pressure.
+    /// Defaults to 5000 ms (matching the pre-v2 spare-block age and avoiding 250 ms thrashing);
+    /// overridable via `NATIVE_METAL_PURGE_AGE_MS` (clamped to 50..=300000 ms).
     pub fn age() -> Duration {
-        Duration::from_millis(250)
+        const DEFAULT_AGE_MS: u64 = 5_000;
+        const MIN_AGE_MS: u64 = 50;
+        const MAX_AGE_MS: u64 = 300_000;
+        static AGE: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
+        *AGE.get_or_init(|| {
+            let ms = std::env::var("NATIVE_METAL_PURGE_AGE_MS")
+                .ok()
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .map_or(DEFAULT_AGE_MS, |v| v.clamp(MIN_AGE_MS, MAX_AGE_MS));
+            Duration::from_millis(ms)
+        })
     }
 
     fn now_ms(&self) -> u64 {
