@@ -68,6 +68,23 @@ static bool completePendingAt(size_t idx) {
 }
 
 extern "C" {
+NmbDevice *nmb_device_open_with_worker_start(const char *loader, const char *cache, void (*)(void)) { return nmb_device_open(loader, cache); }
+NmbArgumentEncoder *nmb_function_new_argument_encoder(const NmbFunction *, uint64_t) { return nullptr; }
+void nmb_argument_encoder_release(NmbArgumentEncoder *) {}
+uint64_t nmb_argument_encoder_encoded_length(const NmbArgumentEncoder *) { return 0; }
+uint64_t nmb_argument_encoder_alignment(const NmbArgumentEncoder *) { return 8; }
+bool nmb_argument_encoder_set_argument_buffer(NmbArgumentEncoder *, const NmbBuffer *, uint64_t) { return false; }
+bool nmb_argument_encoder_set_buffer(NmbArgumentEncoder *, const NmbBuffer *, uint64_t, uint64_t) { return false; }
+bool nmb_argument_encoder_set_texture(NmbArgumentEncoder *, const NmbTexture *, uint64_t) { return false; }
+bool nmb_argument_encoder_set_sampler(NmbArgumentEncoder *, const NmbSampler *, uint64_t) { return false; }
+void *nmb_argument_encoder_constant_data(const NmbArgumentEncoder *, uint64_t) { return nullptr; }
+
+uint32_t nmb_render_encode_batch(NmbEncoder *, uint32_t, const NmbBatchCmd *, uint32_t,
+                                 const uint8_t *, size_t, uint32_t *first_failed) {
+    if (first_failed) *first_failed = 0;
+    return 0;
+}
+
 const char *nmb_last_error(void) { return gLastErr; }
 const char *nmb_runtime_build(void) { return "mock-surface-use-host"; }
 NmbDevice *nmb_device_open(const char *, const char *) { return new NmbDevice{1}; }

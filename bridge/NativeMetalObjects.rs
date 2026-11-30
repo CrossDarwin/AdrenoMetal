@@ -3630,6 +3630,509 @@ pub extern "C" fn nmb_render_draw_indexed(encoder: *mut NmbEncoder, primitive: u
     })
 }
 
+pub const NMB_BATCH_VERSION: u32 = 1;
+pub const NMB_BATCH_OP_SET_PIPELINE: u16 = 1;
+pub const NMB_BATCH_OP_SET_DEPTH_STENCIL: u16 = 2;
+pub const NMB_BATCH_OP_SET_BUFFER: u16 = 3;
+pub const NMB_BATCH_OP_SET_BUFFER_OFFSET: u16 = 4;
+pub const NMB_BATCH_OP_SET_BYTES: u16 = 5;
+pub const NMB_BATCH_OP_SET_TEXTURE: u16 = 6;
+pub const NMB_BATCH_OP_SET_SAMPLER: u16 = 7;
+pub const NMB_BATCH_OP_SET_VIEWPORT: u16 = 8;
+pub const NMB_BATCH_OP_SET_SCISSOR: u16 = 9;
+pub const NMB_BATCH_OP_SET_RASTER: u16 = 10;
+pub const NMB_BATCH_OP_SET_STENCIL_REF: u16 = 11;
+pub const NMB_BATCH_OP_SET_BLEND_COLOR: u16 = 12;
+pub const NMB_BATCH_OP_SET_DEPTH_BIAS: u16 = 13;
+pub const NMB_BATCH_OP_SET_DEPTH_CLIP: u16 = 14;
+pub const NMB_BATCH_OP_DRAW: u16 = 15;
+pub const NMB_BATCH_OP_DRAW_INDEXED: u16 = 16;
+
+pub const NMB_BATCH_FLAG_SURFACE_SEED: u8 = 1 << 0;
+const NMB_BATCH_MAX_BYTES_LEN: u32 = 65_536;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct NmbBatchCmd {
+    pub op: u16,
+    pub stage: u8,
+    pub flags: u8,
+    pub index: u32,
+    pub handle: *const c_void,
+    pub a: u64,
+    pub b: u64,
+    pub c: u32,
+    pub d: u32,
+    pub e: u32,
+    pub f: u32,
+}
+
+const _: () = {
+    assert!(std::mem::size_of::<NmbBatchCmd>() == 48);
+    assert!(std::mem::align_of::<NmbBatchCmd>() == 8);
+    assert!(std::mem::offset_of!(NmbBatchCmd, op) == 0);
+    assert!(std::mem::offset_of!(NmbBatchCmd, stage) == 2);
+    assert!(std::mem::offset_of!(NmbBatchCmd, flags) == 3);
+    assert!(std::mem::offset_of!(NmbBatchCmd, index) == 4);
+    assert!(std::mem::offset_of!(NmbBatchCmd, handle) == 8);
+    assert!(std::mem::offset_of!(NmbBatchCmd, a) == 16);
+    assert!(std::mem::offset_of!(NmbBatchCmd, b) == 24);
+    assert!(std::mem::offset_of!(NmbBatchCmd, c) == 32);
+    assert!(std::mem::offset_of!(NmbBatchCmd, d) == 36);
+    assert!(std::mem::offset_of!(NmbBatchCmd, e) == 40);
+    assert!(std::mem::offset_of!(NmbBatchCmd, f) == 44);
+};
+
+fn validate_render_batch(
+    version: u32,
+    cmds: &[NmbBatchCmd],
+    arena_ptr_non_null: bool,
+    arena_len: usize,
+) -> Result<(), (u32, String)> {
+    if version != NMB_BATCH_VERSION {
+        return Err((0, format!("unsupported render batch version {version}")));
+    }
+    let arena_len_u64 = arena_len as u64;
+    for (idx, cmd) in cmds.iter().enumerate() {
+        let i = idx as u32;
+        let check_arena = |off: u64, len: u64| -> Result<(), (u32, String)> {
+            let end = off.checked_add(len).ok_or_else(|| {
+                (i, format!("render batch op {i}: arena offset overflow"))
+            })?;
+            if end > arena_len_u64 {
+                return Err((i, format!("render batch op {i}: arena range {off}+{len} exceeds {arena_len}")));
+            }
+            if len > 0 && !arena_ptr_non_null {
+                return Err((i, format!("render batch op {i}: null arena with nonzero length {len}")));
+            }
+            Ok(())
+        };
+        let is_stage_op = matches!(
+            cmd.op,
+            NMB_BATCH_OP_SET_BUFFER
+                | NMB_BATCH_OP_SET_BUFFER_OFFSET
+                | NMB_BATCH_OP_SET_BYTES
+                | NMB_BATCH_OP_SET_TEXTURE
+                | NMB_BATCH_OP_SET_SAMPLER
+        );
+        if is_stage_op {
+            if cmd.stage != VERTEX as u8 && cmd.stage != FRAGMENT as u8 {
+                return Err((i, format!("render batch op {i}: invalid render stage {}", cmd.stage)));
+            }
+        } else if cmd.stage != 0 {
+            return Err((i, format!("render batch op {i}: unexpected stage {}", cmd.stage)));
+        }
+        if cmd.op == NMB_BATCH_OP_SET_TEXTURE {
+            if (cmd.flags & !NMB_BATCH_FLAG_SURFACE_SEED) != 0 {
+                return Err((i, format!("render batch op {i}: invalid texture flags 0x{:x}", cmd.flags)));
+            }
+            if (cmd.flags & NMB_BATCH_FLAG_SURFACE_SEED) != 0 && cmd.handle.is_null() {
+                return Err((i, format!("render batch op {i}: surface seed flag with null texture")));
+            }
+        } else if cmd.flags != 0 {
+            return Err((i, format!("render batch op {i}: unexpected flags 0x{:x}", cmd.flags)));
+        }
+        match cmd.op {
+            NMB_BATCH_OP_SET_PIPELINE => {
+                if cmd.handle.is_null() {
+                    return Err((i, format!("render batch op {i}: null render pipeline")));
+                }
+            }
+            NMB_BATCH_OP_SET_DEPTH_STENCIL
+            | NMB_BATCH_OP_SET_BUFFER
+            | NMB_BATCH_OP_SET_BUFFER_OFFSET
+            | NMB_BATCH_OP_SET_TEXTURE
+            | NMB_BATCH_OP_SET_SAMPLER
+            | NMB_BATCH_OP_SET_RASTER
+            | NMB_BATCH_OP_SET_STENCIL_REF
+            | NMB_BATCH_OP_SET_BLEND_COLOR
+            | NMB_BATCH_OP_SET_DEPTH_BIAS
+            | NMB_BATCH_OP_SET_DEPTH_CLIP
+            | NMB_BATCH_OP_DRAW => {}
+            NMB_BATCH_OP_SET_BYTES => {
+                if cmd.c > NMB_BATCH_MAX_BYTES_LEN {
+                    return Err((i, format!("render batch op {i}: setBytes length {} exceeds {}", cmd.c, NMB_BATCH_MAX_BYTES_LEN)));
+                }
+                check_arena(cmd.a, cmd.c as u64)?;
+            }
+            NMB_BATCH_OP_SET_VIEWPORT => {
+                if cmd.c != 48 {
+                    return Err((i, format!("render batch op {i}: viewport payload length {} != 48", cmd.c)));
+                }
+                check_arena(cmd.a, 48)?;
+            }
+            NMB_BATCH_OP_SET_SCISSOR => {
+                if cmd.c != 32 {
+                    return Err((i, format!("render batch op {i}: scissor payload length {} != 32", cmd.c)));
+                }
+                check_arena(cmd.a, 32)?;
+            }
+            NMB_BATCH_OP_DRAW_INDEXED => {
+                if cmd.handle.is_null() {
+                    return Err((i, format!("render batch op {i}: null index buffer")));
+                }
+            }
+            other => {
+                return Err((i, format!("render batch op {i}: unknown opcode {other}")));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn exec_render_batch_op(enc: &mut NmbEncoder, cmd: &NmbBatchCmd, arena: &[u8]) -> Result<(), String> {
+    match cmd.op {
+        NMB_BATCH_OP_SET_PIPELINE => {
+            let pipeline = get(cmd.handle as *const NmbRenderPipeline)?;
+            let mask = enc.packed_aspects;
+            let variant = pipeline.0.packed_variant(mask)?;
+            let NmbEncoderKind::Render(ref mut r) = enc.kind else {
+                return Err("not a render encoder".into());
+            };
+            if let Some(state) = variant {
+                r.set_render_pipeline_state(&state).map_err(e("packed render pipeline"))?;
+                enc.owners.lock().unwrap_or_else(|e| e.into_inner()).push(state.ownership.clone());
+            } else {
+                r.set_render_pipeline_state(&pipeline.0).map_err(e("render pipeline"))?;
+            }
+            Ok(())
+        }
+        NMB_BATCH_OP_SET_DEPTH_STENCIL => {
+            let state = optional(cmd.handle as *const NmbDepthStencil)?.map(|s| &s.0);
+            let NmbEncoderKind::Render(ref mut r) = enc.kind else {
+                return Err("not a render encoder".into());
+            };
+            r.set_depth_stencil_state(state).map_err(e("depth/stencil state"))
+        }
+        NMB_BATCH_OP_SET_BUFFER => {
+            let buffer = optional(cmd.handle as *const NmbBuffer)?.map(|b| b.0.live()).transpose()?;
+            let buffer = buffer.as_deref().map(|b| &**b);
+            let NmbEncoderKind::Render(ref mut r) = enc.kind else {
+                return Err("not a render encoder".into());
+            };
+            match cmd.stage as u32 {
+                VERTEX => r.set_vertex_buffer(buffer, cmd.a, cmd.index),
+                FRAGMENT => r.set_fragment_buffer(buffer, cmd.a, cmd.index),
+                other => return Err(bad_stage(other)),
+            }
+            .map_err(e("set buffer"))
+        }
+        NMB_BATCH_OP_SET_BUFFER_OFFSET => {
+            let NmbEncoderKind::Render(ref mut r) = enc.kind else {
+                return Err("not a render encoder".into());
+            };
+            match cmd.stage as u32 {
+                VERTEX => r.set_vertex_buffer_offset(cmd.a, cmd.index),
+                FRAGMENT => r.set_fragment_buffer_offset(cmd.a, cmd.index),
+                other => return Err(bad_stage(other)),
+            }
+            .map_err(e("set buffer offset"))
+        }
+        NMB_BATCH_OP_SET_BYTES => {
+            let off = cmd.a as usize;
+            let len = cmd.c as usize;
+            let bytes = &arena[off..off + len];
+            let NmbEncoderKind::Render(ref mut r) = enc.kind else {
+                return Err("not a render encoder".into());
+            };
+            match cmd.stage as u32 {
+                VERTEX => r.set_vertex_bytes(bytes, cmd.index),
+                FRAGMENT => r.set_fragment_bytes(bytes, cmd.index),
+                other => return Err(bad_stage(other)),
+            }
+            .map_err(e("set bytes"))
+        }
+        NMB_BATCH_OP_SET_TEXTURE => {
+            let texture = optional(cmd.handle as *const NmbTexture)?.map(|t| t.0.slot()).transpose()?;
+            if let Some(ref tex) = texture {
+                if (cmd.flags & NMB_BATCH_FLAG_SURFACE_SEED) != 0 {
+                    tex.set_surface_seed(cmd.d);
+                }
+                tex.refresh_ycbcr_for_use(enc.command_buffer_id)?;
+                if tex.packed_attachment() {
+                    enc.owners.lock().unwrap_or_else(|e| e.into_inner()).push(tex.ownership.clone());
+                }
+            }
+            let redirected = match (enc.separated_depth_stencil.as_ref(), texture.as_deref()) {
+                (Some(separated), Some(tex)) => separated.redirected(tex)?,
+                _ => None,
+            };
+            let texture_ref = redirected.or_else(|| texture.as_deref().map(|t| &**t));
+            let NmbEncoderKind::Render(ref mut r) = enc.kind else {
+                return Err("not a render encoder".into());
+            };
+            match cmd.stage as u32 {
+                VERTEX => r.set_vertex_texture(texture_ref, cmd.index),
+                FRAGMENT => r.set_fragment_texture(texture_ref, cmd.index),
+                other => return Err(bad_stage(other)),
+            }
+            .map_err(e("set texture"))
+        }
+        NMB_BATCH_OP_SET_SAMPLER => {
+            let sampler = optional(cmd.handle as *const NmbSampler)?.map(|s| &s.0);
+            let NmbEncoderKind::Render(ref mut r) = enc.kind else {
+                return Err("not a render encoder".into());
+            };
+            match cmd.stage as u32 {
+                VERTEX => r.set_vertex_sampler_state(sampler, cmd.index),
+                FRAGMENT => r.set_fragment_sampler_state(sampler, cmd.index),
+                other => return Err(bad_stage(other)),
+            }
+            .map_err(e("set sampler"))
+        }
+        NMB_BATCH_OP_SET_VIEWPORT => {
+            let off = cmd.a as usize;
+            let raw_bytes = &arena[off..off + 48];
+            let read_f64 = |idx: usize| -> f64 {
+                f64::from_ne_bytes(raw_bytes[idx * 8..(idx + 1) * 8].try_into().unwrap())
+            };
+            let NmbEncoderKind::Render(ref mut r) = enc.kind else {
+                return Err("not a render encoder".into());
+            };
+            r.set_viewport(Viewport {
+                origin_x: read_f64(0),
+                origin_y: read_f64(1),
+                width: read_f64(2),
+                height: read_f64(3),
+                znear: read_f64(4),
+                zfar: read_f64(5),
+            })
+            .map_err(e("viewport"))
+        }
+        NMB_BATCH_OP_SET_SCISSOR => {
+            let off = cmd.a as usize;
+            let raw_bytes = &arena[off..off + 32];
+            let mut vals = [0u64; 4];
+            for (k, slot) in vals.iter_mut().enumerate() {
+                *slot = u64::from_ne_bytes(raw_bytes[k * 8..(k + 1) * 8].try_into().unwrap());
+            }
+            let NmbEncoderKind::Render(ref mut r) = enc.kind else {
+                return Err("not a render encoder".into());
+            };
+            r.set_scissor_rect(scissor(&vals)?);
+            Ok(())
+        }
+        NMB_BATCH_OP_SET_RASTER => {
+            let NmbEncoderKind::Render(ref mut r) = enc.kind else {
+                return Err("not a render encoder".into());
+            };
+            r.set_cull_mode(raw::<CullMode>(cmd.a, "cull mode")?);
+            r.set_front_facing_winding(raw::<Winding>(cmd.b, "winding")?);
+            r.set_triangle_fill_mode(raw::<TriangleFillMode>(cmd.c as u64, "fill mode")?)
+                .map_err(e("fill mode"))
+        }
+        NMB_BATCH_OP_SET_STENCIL_REF => {
+            let NmbEncoderKind::Render(ref mut r) = enc.kind else {
+                return Err("not a render encoder".into());
+            };
+            r.set_stencil_front_back_reference_value(cmd.c, cmd.d);
+            Ok(())
+        }
+        NMB_BATCH_OP_SET_BLEND_COLOR => {
+            let NmbEncoderKind::Render(ref mut r) = enc.kind else {
+                return Err("not a render encoder".into());
+            };
+            r.set_blend_color(
+                f32::from_bits(cmd.c),
+                f32::from_bits(cmd.d),
+                f32::from_bits(cmd.e),
+                f32::from_bits(cmd.f),
+            );
+            Ok(())
+        }
+        NMB_BATCH_OP_SET_DEPTH_BIAS => {
+            let NmbEncoderKind::Render(ref mut r) = enc.kind else {
+                return Err("not a render encoder".into());
+            };
+            r.set_depth_bias(f32::from_bits(cmd.c), f32::from_bits(cmd.d), f32::from_bits(cmd.e));
+            Ok(())
+        }
+        NMB_BATCH_OP_SET_DEPTH_CLIP => {
+            let NmbEncoderKind::Render(ref mut r) = enc.kind else {
+                return Err("not a render encoder".into());
+            };
+            r.set_depth_clip_mode(raw::<DepthClipMode>(cmd.a, "depth clip mode")?)
+                .map_err(e("depth clip mode"))
+        }
+        NMB_BATCH_OP_DRAW => {
+            let NmbEncoderKind::Render(ref mut r) = enc.kind else {
+                return Err("not a render encoder".into());
+            };
+            r.draw_primitives(
+                raw::<PrimitiveType>(cmd.a, "primitive")?,
+                cmd.c,
+                cmd.d,
+                cmd.e,
+                cmd.f,
+            )
+            .map_err(e("draw"))
+        }
+        NMB_BATCH_OP_DRAW_INDEXED => {
+            let index_buf = get(cmd.handle as *const NmbBuffer)?.0.live()?;
+            let NmbEncoderKind::Render(ref mut r) = enc.kind else {
+                return Err("not a render encoder".into());
+            };
+            r.draw_indexed_primitives(
+                raw::<PrimitiveType>(cmd.a, "primitive")?,
+                cmd.c,
+                metal2vulkan_runtime::IndexBuffer {
+                    index_type: raw::<IndexType>(cmd.index as u64, "index type")?,
+                    buffer: &*index_buf,
+                    offset: cmd.b,
+                },
+                cmd.d,
+                cmd.e as i32,
+                cmd.f,
+            )
+            .map_err(e("indexed draw"))
+        }
+        other => Err(format!("unknown render batch opcode {other}")),
+    }
+}
+
+/// Execute a pre-validated POD render command batch in one FFI call.
+///
+/// # Safety
+/// `cmds` must point to `count` readable `NmbBatchCmd` entries when `count > 0`;
+/// `arena` must point to `arena_len` readable bytes when `arena_len > 0`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nmb_render_encode_batch(
+    encoder: *mut NmbEncoder,
+    version: u32,
+    cmds: *const NmbBatchCmd,
+    count: u32,
+    arena: *const u8,
+    arena_len: usize,
+    first_failed: *mut u32,
+) -> u32 {
+    if !first_failed.is_null() {
+        // SAFETY: caller provides writable out-param when non-null.
+        unsafe { *first_failed = 0 };
+    }
+    let fallback = count.max(1);
+    guard(fallback, || {
+        if version != NMB_BATCH_VERSION {
+            return Err(format!("unsupported render batch version {version}"));
+        }
+        let enc = get_mut(encoder)?;
+        if !matches!(enc.kind, NmbEncoderKind::Render(_)) {
+            return Err("not a render encoder".into());
+        }
+        if count == 0 {
+            return Ok(0);
+        }
+        if cmds.is_null() {
+            return Err("null render batch commands".into());
+        }
+        // SAFETY: caller contract guarantees `count` initialized records.
+        let slice = unsafe { std::slice::from_raw_parts(cmds, count as usize) };
+        if let Err((idx, msg)) = validate_render_batch(version, slice, !arena.is_null(), arena_len) {
+            if !first_failed.is_null() {
+                // SAFETY: caller provides writable out-param.
+                unsafe { *first_failed = idx };
+            }
+            return Err(msg);
+        }
+        let arena_slice: &[u8] = if arena_len == 0 || arena.is_null() {
+            &[]
+        } else {
+            // SAFETY: caller contract guarantees `arena_len` readable bytes.
+            unsafe { std::slice::from_raw_parts(arena, arena_len) }
+        };
+        let mut failures: u32 = 0;
+        let mut first_err: Option<(u32, String)> = None;
+        for (idx, cmd) in slice.iter().enumerate() {
+            if let Err(err) = exec_render_batch_op(enc, cmd, arena_slice) {
+                failures = failures.saturating_add(1);
+                if first_err.is_none() {
+                    first_err = Some((idx as u32, err));
+                }
+            }
+        }
+        if let Some((idx, err)) = first_err {
+            if !first_failed.is_null() {
+                // SAFETY: caller provides writable out-param.
+                unsafe { *first_failed = idx };
+            }
+            set_error(err);
+        }
+        Ok(failures)
+    })
+}
+
+#[cfg(test)]
+mod render_batch_abi_tests {
+    use super::*;
+
+    fn zero_cmd(op: u16) -> NmbBatchCmd {
+        NmbBatchCmd {
+            op,
+            stage: 0,
+            flags: 0,
+            index: 0,
+            handle: std::ptr::null(),
+            a: 0,
+            b: 0,
+            c: 0,
+            d: 0,
+            e: 0,
+            f: 0,
+        }
+    }
+
+    #[test]
+    fn batch_prevalidation_rejects_bad_version_opcode_stage_and_bounds() {
+        let mut draw = zero_cmd(NMB_BATCH_OP_DRAW);
+        draw.d = 3;
+        assert!(validate_render_batch(NMB_BATCH_VERSION, &[draw], false, 0).is_ok());
+        assert_eq!(validate_render_batch(99, &[draw], false, 0).unwrap_err().0, 0);
+
+        let bad_op = zero_cmd(999);
+        assert_eq!(validate_render_batch(1, &[draw, bad_op], false, 0).unwrap_err().0, 1);
+
+        let mut bad_stage = zero_cmd(NMB_BATCH_OP_SET_BUFFER);
+        bad_stage.stage = 0; // COMPUTE invalid for render batch
+        assert_eq!(validate_render_batch(1, &[bad_stage], false, 0).unwrap_err().0, 0);
+
+        let mut overflow = zero_cmd(NMB_BATCH_OP_SET_BYTES);
+        overflow.stage = 2;
+        overflow.a = u64::MAX - 4;
+        overflow.c = 16;
+        assert_eq!(validate_render_batch(1, &[overflow], true, 128).unwrap_err().0, 0);
+
+        let mut oob = zero_cmd(NMB_BATCH_OP_SET_BYTES);
+        oob.stage = 1;
+        oob.a = 60;
+        oob.c = 10;
+        assert_eq!(validate_render_batch(1, &[oob], true, 64).unwrap_err().0, 0);
+
+        let mut vp_bad = zero_cmd(NMB_BATCH_OP_SET_VIEWPORT);
+        vp_bad.c = 40;
+        assert_eq!(validate_render_batch(1, &[vp_bad], true, 64).unwrap_err().0, 0);
+
+        let mut sc_ok = zero_cmd(NMB_BATCH_OP_SET_SCISSOR);
+        sc_ok.a = 16;
+        sc_ok.c = 32;
+        assert!(validate_render_batch(1, &[sc_ok], true, 48).is_ok());
+
+        let null_idx = zero_cmd(NMB_BATCH_OP_DRAW_INDEXED);
+        assert_eq!(validate_render_batch(1, &[null_idx], false, 0).unwrap_err().0, 0);
+
+        let mut bad_seed = zero_cmd(NMB_BATCH_OP_SET_TEXTURE);
+        bad_seed.stage = 2;
+        bad_seed.flags = NMB_BATCH_FLAG_SURFACE_SEED;
+        assert_eq!(validate_render_batch(1, &[bad_seed], false, 0).unwrap_err().0, 0);
+
+        // Null encoder and bad version through FFI return non-zero without touching null pointers.
+        let mut failed = 99u32;
+        let rc = unsafe {
+            nmb_render_encode_batch(std::ptr::null_mut(), 99, &draw, 1, std::ptr::null(), 0, &mut failed)
+        };
+        assert_eq!(rc, 1);
+        assert_eq!(failed, 0);
+    }
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn nmb_render_draw_indirect(encoder: *mut NmbEncoder, primitive: u64, indirect: *mut NmbBuffer, indirect_offset: u64)
                                            -> bool {

@@ -466,6 +466,17 @@ static id deviceForPort(unsigned port) {
         // m2v-fe-dedup=0: disable OPT-FE Tier-1 frontend/runtime render-state value deduplication.
         if (bootArgSet("m2v-fe-dedup=0")) setenv("METAL2VULKAN_FE_DEDUP", "0", 1);
         else unsetenv("METAL2VULKAN_FE_DEDUP");
+        // N1: POD render command batching + sound dedup (default OFF = 0 until hardware A/B verified).
+        if (bootArgSet("m2v-cmd-batch=1")) setenv("METAL2VULKAN_CMD_BATCH", "1", 1);
+        else unsetenv("METAL2VULKAN_CMD_BATCH");
+        // N1: single-consumer direct encode + inline submit scheduling-hop reduction (default OFF = 0).
+        if (bootArgSet("m2v-single-consumer=1")) setenv("METAL2VULKAN_SINGLE_CONSUMER", "1", 1);
+        else unsetenv("METAL2VULKAN_SINGLE_CONSUMER");
+        // G1: async pipeline state compilation + strict capability consistency (default OFF = 0).
+        if (bootArgSet("m2v-async-pso=1")) setenv("METAL2VULKAN_ASYNC_PSO", "1", 1);
+        else unsetenv("METAL2VULKAN_ASYNC_PSO");
+        if (bootArgSet("m2v-caps-strict=1")) setenv("METAL2VULKAN_CAPS_STRICT", "1", 1);
+        else unsetenv("METAL2VULKAN_CAPS_STRICT");
         // m2v-pass-fusion=0: disable OPT-PF Part A same-CB adjacent safe render-encoder fusion (default 1 after #678/#681 KEEP).
         if (bootArgSet("m2v-pass-fusion=0")) unsetenv("METAL2VULKAN_PASS_FUSION");
         else setenv("METAL2VULKAN_PASS_FUSION", "1", 1);

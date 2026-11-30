@@ -2578,6 +2578,7 @@ static void dumpSurfacesOnce(NSSet *textures,NSSet *owners) {
  uint32_t createCpu,createTid,commitCpu,commitTid;
  BOOL earlyEligible;   // made by the render server's thread: its completed handlers may run at submission (see fireEarly)
  std::vector<WatchedSource> watched;
+ __unsafe_unretained id _activeRenderEncoder;
 }
 @property(nonatomic) NmbCommandBuffer *handle;
 @property(nonatomic,strong) NBQueue *queue;
@@ -2635,15 +2636,18 @@ struct SingleSampleCopy {
  bool active;
 };
 struct DrawStateNote;
+struct PodRenderState;
 @interface NBEncoder : NBObject {
 @public
  NmbEncoder *_handle;
  std::vector<SingleSampleCopy> *_resolveCopies;
  DrawStateNote *_drawNote;
+ PodRenderState *_podState;
 }
 @property(nonatomic) NmbEncoder *handle;
 @property(nonatomic,strong) NBCommandBuffer *commandBuffer;
 - (bool)check:(bool)ok what:(const char *)what;
+- (void)flushPodBatchReset:(BOOL)resetCache;
 @property(nonatomic,strong) NSMutableArray *dumpEntries;   // its NATIVE_METAL_DUMP_CB targets, given its label at endEncoding
 // NATIVE_METAL_DUMP_CB: what is bound (stage << 8 | index: an [buffer, offset] pair or the bytes), the pipeline and depth/stencil state
 // set, and how many draws so far.
@@ -2744,6 +2748,32 @@ static void dumpNote(NBCommandBuffer *commandBuffer,NSMutableArray *into,id text
 static const bool gEncodeThread=access("/private/var/ngpu/debug/no-encode-thread",F_OK)!=0 &&
                                 !(getenv("METAL2VULKAN_INLINE_ENCODE") && strcmp(getenv("METAL2VULKAN_INLINE_ENCODE"),"1")==0) &&
                                 (isRenderServer() || access("/private/var/ngpu/debug/encode-thread",F_OK)==0);
+// N1 switches: lazily read post-deviceForPort() setenv (never load-time static init).
+static inline bool cmdBatchEnabled() {
+ static int cached=-1;
+ int val=__atomic_load_n(&cached,__ATOMIC_RELAXED);
+ if(__builtin_expect(val<0,0)) {
+  const char *v=getenv("METAL2VULKAN_CMD_BATCH");
+  val=(v && strcmp(v,"1")==0)?1:0;
+  __atomic_store_n(&cached,val,__ATOMIC_RELAXED);
+ }
+ return val!=0;
+}
+static inline bool singleConsumerEnabled() {
+ static int cached=-1;
+ int val=__atomic_load_n(&cached,__ATOMIC_RELAXED);
+ if(__builtin_expect(val<0,0)) {
+  const char *v=getenv("METAL2VULKAN_SINGLE_CONSUMER");
+  val=(v && strcmp(v,"1")==0)?1:0;
+  __atomic_store_n(&cached,val,__ATOMIC_RELAXED);
+ }
+ return val!=0;
+}
+static inline bool encodeThreadEnabled() {
+ if(__builtin_expect(singleConsumerEnabled(),0))return false;
+ return gEncodeThread;
+}
+static thread_local bool tInSingleConsumerCommit=false;
 
 // M4.7 Switch S1: Lock-free ulock wait primitives (ChangeWord + UL_UNFAIR_LOCK OwnedWord with RT turnstile donation)
 // and lock-free MPSC HandoffQueue (ported from ios-on-switch-lmao TegraGM20BMetal).
@@ -3338,13 +3368,13 @@ static void encodeFlush(bool force=false) {
 }
 // A closure takes what it uses by value (C arrays as std::array) or strongly (the objects whose handles it passes), as the call made it.
 template<class F> static void encodeLaterRaw(F &&work) {
- if(!gEncodeThread || onEncodeQueue()){work();return;}
+ if(!encodeThreadEnabled() || onEncodeQueue()){work();return;}
  EncodeBatch *b=ensureBatch();
  b->add(std::forward<F>(work));
  if(b->count>=128)encodeFlush();
 }
 static void encodeDrain() {
- if(!gEncodeThread || onEncodeQueue())return;
+ if(!encodeThreadEnabled() || onEncodeQueue())return;
  EncodeThread &t=encodeThread();
  if((!tBatch || !tBatch->count) && t.inFlight.load(std::memory_order_acquire)==0)return;
  std::atomic<bool> drained{false};
@@ -3385,7 +3415,7 @@ template<class F> static void encodeLater(F &&work,const char *label,uint32_t li
 }
 #define ENCODE(...) encodeLater([=]{__VA_ARGS__;},__func__,__LINE__,diagOn()?encodeCommandOf(self):0)
 template<class F> static inline void encodeLaterPinned(__unsafe_unretained id owner,F &&work,const char *label,uint32_t line,uint64_t command) {
- if(!gEncodeThread || onEncodeQueue()){work();return;}
+ if(!encodeThreadEnabled() || onEncodeQueue()){work();return;}
  if(__builtin_expect(diagOn(),0)) {
   __strong id strongOwner=owner;
   using Closure=std::decay_t<F>;
@@ -3480,14 +3510,111 @@ static uint64_t encodeCommandOf(id object) {
  if([object isKindOfClass:[NBEncoder class]])return ((NBEncoder *)object).commandBuffer->traceNumber;
  return 0;
 }
+struct PodRenderState {
+ static constexpr uint32_t kMaxOps=256;
+ static constexpr size_t kMaxArena=65536;
+ struct BufSlot { const void *obj=nullptr; uint64_t offset=0; uint8_t kind=0; }; // 0=empty, 1=buffer, 2=bytes
+ struct TexSlot { const void *obj=nullptr; uint32_t seed=0; bool hasSurface=false; bool notedWrite=false; bool valid=false; };
+ struct SampSlot { const void *obj=nullptr; bool valid=false; };
+ std::vector<NmbBatchCmd> cmds;
+ std::vector<uint8_t> arena;
+ BufSlot buf[2][31]{};
+ TexSlot tex[2][128]{};
+ SampSlot samp[2][16]{};
+ uint32_t stencilFront=0,stencilBack=0; bool hasStencilRef=false;
+ uint32_t blendBits[4]{}; bool hasBlendColor=false;
+ uint32_t biasBits[3]{}; bool hasDepthBias=false;
+ void resetCache() {
+  memset(buf,0,sizeof buf);
+  memset(tex,0,sizeof tex);
+  memset(samp,0,sizeof samp);
+  hasStencilRef=false;hasBlendColor=false;hasDepthBias=false;
+ }
+ void clearBatch() { cmds.clear(); arena.clear(); }
+ bool needsFlush(size_t extraArena) const {
+  return cmds.size()>=kMaxOps || (!cmds.empty() && arena.size()+extraArena>kMaxArena);
+ }
+ uint64_t appendArena(const void *src,size_t len) {
+  const uint64_t off=(uint64_t)arena.size();
+  if(len) {
+   const size_t cur=arena.size();
+   arena.resize(cur+len);
+   memcpy(arena.data()+cur,src,len);
+  }
+  return off;
+ }
+};
+struct PodBatchPayload {
+ std::vector<NmbBatchCmd> cmds;
+ std::vector<uint8_t> arena;
+};
+static inline PodRenderState *ensurePodState(__unsafe_unretained NBEncoder *e) {
+ if(__builtin_expect(!e->_podState,0)) {
+  e->_podState=new PodRenderState;
+  e->_podState->cmds.reserve(32);
+  e->_podState->arena.reserve(512);
+ }
+ return e->_podState;
+}
+static void flushPodState(__unsafe_unretained NBEncoder *e,bool resetCache) {
+ PodRenderState *st=e->_podState;
+ if(!st)return;
+ if(!st->cmds.empty()) {
+  if(!encodeThreadEnabled() || onEncodeQueue()) {
+   uint32_t firstFailed=0;
+   const uint32_t failed=nmb_render_encode_batch(
+       e->_handle,NMB_BATCH_VERSION,st->cmds.data(),(uint32_t)st->cmds.size(),
+       st->arena.empty()?nullptr:st->arena.data(),st->arena.size(),&firstFailed);
+   if(__builtin_expect(failed!=0,0))encCheck(e,false,"renderBatch");
+   st->clearBatch();
+  } else {
+   PodBatchPayload *payload=new PodBatchPayload;
+   payload->cmds.swap(st->cmds);
+   payload->arena.swap(st->arena);
+   __unsafe_unretained NBEncoder *enc=e;
+   EncodeBatch *b=ensureBatch();
+   b->pin(enc);
+   b->add([enc,payload]{
+    uint32_t firstFailed=0;
+    const uint32_t failed=nmb_render_encode_batch(
+        enc->_handle,NMB_BATCH_VERSION,payload->cmds.data(),(uint32_t)payload->cmds.size(),
+        payload->arena.empty()?nullptr:payload->arena.data(),payload->arena.size(),&firstFailed);
+    delete payload;
+    if(__builtin_expect(failed!=0,0))encCheck(enc,false,"renderBatch");
+   });
+   if(b->count>=128)encodeFlush();
+  }
+ }
+ if(resetCache)st->resetCache();
+}
+static inline void appendPodCmd(__unsafe_unretained NBEncoder *e,const NmbBatchCmd &cmd) {
+ PodRenderState *st=ensurePodState(e);
+ if(st->needsFlush(0))flushPodState(e,false);
+ st->cmds.push_back(cmd);
+}
+static inline void appendPodCmdArena(__unsafe_unretained NBEncoder *e,NmbBatchCmd cmd,const void *src,size_t len) {
+ PodRenderState *st=ensurePodState(e);
+ if(st->needsFlush(len))flushPodState(e,false);
+ cmd.a=st->appendArena(src,len);
+ cmd.c=(uint32_t)len;
+ st->cmds.push_back(cmd);
+}
+static inline bool feDedupEnabled();
+static inline bool podDedupActive(__unsafe_unretained NBCommandBuffer *cb) {
+ return cmdBatchEnabled() && feDedupEnabled() && !diagOn() && !dumpMaybe(cb) && !drawStatsOn() && !gWatchSources;
+}
 static inline void nbEncoderCleanup(__unsafe_unretained NBEncoder *e) {
  DetailSpan timing(16,(uintptr_t)e->_handle);
+ NBCommandBuffer *cb=e.commandBuffer;
+ if(cb && cb->_activeRenderEncoder==e)cb->_activeRenderEncoder=nil;
+ if(e->_podState){delete e->_podState;e->_podState=nullptr;}
  if(e->_handle){nmb_encoder_discard(e->_handle);e->_handle=nullptr;}
  if(e->_resolveCopies){delete e->_resolveCopies;e->_resolveCopies=nullptr;}
  if(e->_drawNote){delete e->_drawNote;e->_drawNote=nullptr;}
 }
 @implementation NBEncoder
 - (void)dealloc {nbEncoderCleanup(self);}
+- (void)flushPodBatchReset:(BOOL)resetCache {(void)resetCache;}
 // A setter of `kind` at `key` (UINT32_MAX: one not compared) binding `object` with `value`, for the draw-stats tally.
 - (void)noteState:(uint32_t)kind key:(uint32_t)key object:(const void *)object value:(uint64_t)value {
  if(!_drawNote)_drawNote=new DrawStateNote;
@@ -3528,6 +3655,7 @@ static inline void nbEncoderCleanup(__unsafe_unretained NBEncoder *e) {
   [self.commandBuffer noteSurfaceWrite:(NBTexture *)resource];
  NBBuffer *buffer=[(id)resource isKindOfClass:[NBBuffer class]]?(NBBuffer *)resource:nil;
  NBTexture *texture=[(id)resource isKindOfClass:[NBTexture class]]?(NBTexture *)resource:nil;
+ [self flushPodBatchReset:YES];
  ENCODE([self check:nmb_encoder_use_resource(self.handle,buffer.handle,texture.handle,usage,stages) what:"useResource"]);
 }
 - (void)useResource:(id<MTLResource>)resource usage:(MTLResourceUsage)usage {
@@ -3550,6 +3678,7 @@ static inline void nbEncoderCleanup(__unsafe_unretained NBEncoder *e) {
  if(self.commandBuffer.committed){[self.commandBuffer refuse:@"heap declaration after commit"];return;}
  if(![(id)heap isKindOfClass:[NBHeap class]]){[self.commandBuffer refuse:@"foreign or nil heap"];return;}
  [self.commandBuffer own:heap];
+ [self flushPodBatchReset:YES];
  ENCODE([self check:nmb_encoder_use_heap(self.handle,self.commandBuffer.handle,[(NBHeap *)heap handle],stages) what:"useHeap"]);
 }
 - (void)useHeaps:(const id<MTLHeap> __unsafe_unretained [])heaps count:(NSUInteger)count stages:(MTLRenderStages)stages {
@@ -3557,6 +3686,7 @@ static inline void nbEncoderCleanup(__unsafe_unretained NBEncoder *e) {
  for(NSUInteger i=0;i<count;++i)[self useHeap:heaps[i] stages:stages];
 }
 - (void)barrierAfter:(MTLRenderStages)after before:(MTLRenderStages)before {
+ [self flushPodBatchReset:YES];
  ENCODE([self check:nmb_encoder_memory_barrier(self.handle,after,before) what:"memoryBarrier"]);
 }
 - (void)memoryBarrierWithScope:(MTLBarrierScope)scope {[self memoryBarrierWithScope:scope afterStages:0 beforeStages:0];}
@@ -3578,6 +3708,8 @@ static inline void nbEncoderCleanup(__unsafe_unretained NBEncoder *e) {
 }
 - (void)endEncoding {
  MetalTimeScope mtlScope;
+ [self flushPodBatchReset:YES];
+ if(_commandBuffer && _commandBuffer->_activeRenderEncoder==self)_commandBuffer->_activeRenderEncoder=nil;
  if(self.label.length)for(NSMutableDictionary *entry in _dumpEntries)entry[@"encoder"]=self.label;
  if(_dumpDraws)dumpLine(_commandBuffer,[NSString stringWithFormat:@"pass %u: %u draws %@",_commandBuffer.dumpPasses,_dumpDraws,self.label?:@""]);
  if(_dumpRuns.count>1 || _dumpDraws>6)for(NSArray *run in _dumpRuns)
@@ -3664,9 +3796,26 @@ static inline void nbEncoderCleanup(__unsafe_unretained NBEncoder *e) {
  if(buffer)[_commandBuffer own:buffer];
  if(drawStatsOn())[self noteState:kDSBuffer key:stage<<8|(uint32_t)index object:(__bridge const void *)buffer value:offset];
  if(dumpMaybe(_commandBuffer))[self dumpBind:buffer?@[buffer,@(offset)]:nil index:index stage:stage];
- __unsafe_unretained NBEncoder *enc=self;
  NmbBuffer *bHandle=buffer?((NBBuffer *)buffer).handle:nullptr;
  const uint32_t idx=(uint32_t)index;
+ if((stage==1 || stage==2) && cmdBatchEnabled()) {
+  const uint8_t kind=buffer?1:0;
+  const void *ptr=(__bridge const void *)buffer;
+  if(idx<31 && podDedupActive(_commandBuffer)) {
+   PodRenderState *st=ensurePodState(self);
+   auto &slot=st->buf[stage-1][idx];
+   if(slot.kind==kind && slot.obj==ptr && (kind==0 || slot.offset==offset))return;
+   slot={ptr,offset,kind};
+  } else if(_podState && idx<31) {
+   _podState->buf[stage-1][idx]={ptr,offset,kind};
+  }
+  NmbBatchCmd cmd{};
+  cmd.op=NMB_BATCH_OP_SET_BUFFER;cmd.stage=(uint8_t)stage;cmd.index=idx;cmd.handle=bHandle;cmd.a=offset;
+  appendPodCmd(self,cmd);
+  return;
+ }
+ if(stage==3)[self flushPodBatchReset:YES];
+ __unsafe_unretained NBEncoder *enc=self;
  encodeLaterPinned(enc,[enc,stage,bHandle,offset,idx]{
   encCheck(enc,nmb_encoder_set_buffer(enc->_handle,stage,bHandle,offset,idx),"setBuffer");
  },__func__,__LINE__,diagOn()?encodeCommandOf(self):0);
@@ -3706,8 +3855,29 @@ static inline void nbEncoderCleanup(__unsafe_unretained NBEncoder *e) {
   if(gWatchSources)[_commandBuffer watchTexture:nt];
  }
  if(dumpMaybe(_commandBuffer))[self dumpBind:texture index:index stage:stage+4];
- __unsafe_unretained NBEncoder *enc=self;
  const uint32_t idx=(uint32_t)index;
+ if((stage==1 || stage==2) && cmdBatchEnabled()) {
+  const void *ptr=(__bridge const void *)texture;
+  NBTexture *nt=(NBTexture *)texture;
+  const bool hasSurf=nt && nt.surface!=nullptr;
+  const uint32_t curSeed=hasSurf?nt.lastSurfaceSeed:0;
+  const bool needsWrite=texture && (texture.usage==MTLTextureUsageUnknown || (texture.usage&MTLTextureUsageShaderWrite));
+  if(idx<128 && podDedupActive(_commandBuffer)) {
+   PodRenderState *st=ensurePodState(self);
+   auto &slot=st->tex[stage-1][idx];
+   if(slot.valid && slot.obj==ptr && !sendSeed && (!hasSurf || (slot.hasSurface && slot.seed==curSeed)) && (!needsWrite || slot.notedWrite))return;
+   slot={ptr,curSeed,hasSurf,needsWrite || slot.notedWrite,true};
+  } else if(_podState && idx<128) {
+   _podState->tex[stage-1][idx]={ptr,curSeed,hasSurf,needsWrite,true};
+  }
+  NmbBatchCmd cmd{};
+  cmd.op=NMB_BATCH_OP_SET_TEXTURE;cmd.stage=(uint8_t)stage;cmd.index=idx;cmd.handle=tHandle;
+  if(sendSeed){cmd.flags=NMB_BATCH_FLAG_SURFACE_SEED;cmd.d=newSeed;}
+  appendPodCmd(self,cmd);
+  return;
+ }
+ if(stage==3)[self flushPodBatchReset:YES];
+ __unsafe_unretained NBEncoder *enc=self;
  encodeLaterPinned(enc,[enc,stage,tHandle,idx,sendSeed,newSeed]{
   if(__builtin_expect(sendSeed,0))nmb_texture_set_surface_seed(tHandle,newSeed);
   encCheck(enc,nmb_encoder_set_texture(enc->_handle,stage,tHandle,idx),"setTexture");
@@ -3719,9 +3889,25 @@ static inline void nbEncoderCleanup(__unsafe_unretained NBEncoder *e) {
  if(sampler)[_commandBuffer own:sampler];
  if(dumpMaybe(_commandBuffer))[self dumpBind:sampler index:index stage:stage+8];
  if(drawStatsOn())[self noteState:kDSSampler key:stage<<8|(uint32_t)index object:(__bridge const void *)sampler value:0];
- __unsafe_unretained NBEncoder *enc=self;
  NmbSampler *sHandle=sampler?((NBSampler *)sampler).handle:nullptr;
  const uint32_t idx=(uint32_t)index;
+ if((stage==1 || stage==2) && cmdBatchEnabled()) {
+  const void *ptr=(__bridge const void *)sampler;
+  if(idx<16 && podDedupActive(_commandBuffer)) {
+   PodRenderState *st=ensurePodState(self);
+   auto &slot=st->samp[stage-1][idx];
+   if(slot.valid && slot.obj==ptr)return;
+   slot={ptr,true};
+  } else if(_podState && idx<16) {
+   _podState->samp[stage-1][idx]={ptr,true};
+  }
+  NmbBatchCmd cmd{};
+  cmd.op=NMB_BATCH_OP_SET_SAMPLER;cmd.stage=(uint8_t)stage;cmd.index=idx;cmd.handle=sHandle;
+  appendPodCmd(self,cmd);
+  return;
+ }
+ if(stage==3)[self flushPodBatchReset:YES];
+ __unsafe_unretained NBEncoder *enc=self;
  encodeLaterPinned(enc,[enc,stage,sHandle,idx]{
   encCheck(enc,nmb_encoder_set_sampler(enc->_handle,stage,sHandle,idx),"setSamplerState");
  },__func__,__LINE__,diagOn()?encodeCommandOf(self):0);
@@ -3737,7 +3923,18 @@ static inline void nbEncoderCleanup(__unsafe_unretained NBEncoder *e) {
  if(dumpMaybe(_commandBuffer))[self dumpBind:[NSData dataWithBytes:bytes length:length] index:index stage:stage];
  if(drawStatsOn())[self noteState:kDSBytes key:stage<<8|(uint32_t)index object:nullptr value:hashBytes(bytes,length)];
  const uint32_t idx=(uint32_t)index;
- if(!gEncodeThread || onEncodeQueue()){encCheck(self,nmb_encoder_set_bytes(_handle,stage,bytes,length,idx),"setBytes");return;}
+ if((stage==1 || stage==2) && cmdBatchEnabled()) {
+  if(bytes && length<=PodRenderState::kMaxArena) {
+   if(idx<31){PodRenderState *st=ensurePodState(self);st->buf[stage-1][idx]={nullptr,0,2};}
+   NmbBatchCmd cmd{};
+   cmd.op=NMB_BATCH_OP_SET_BYTES;cmd.stage=(uint8_t)stage;cmd.index=idx;
+   appendPodCmdArena(self,cmd,bytes,length);
+   return;
+  }
+  [self flushPodBatchReset:YES];
+ }
+ if(stage==3)[self flushPodBatchReset:YES];
+ if(!encodeThreadEnabled() || onEncodeQueue()){encCheck(self,nmb_encoder_set_bytes(_handle,stage,bytes,length,idx),"setBytes");return;}
  if(__builtin_expect(!diagOn(),1)) {
   EncodeBatch *b=ensureBatch();
   b->pin(self);
@@ -3754,6 +3951,7 @@ static inline void nbEncoderCleanup(__unsafe_unretained NBEncoder *e) {
 }
 - (void)fence:(id<MTLFence>)fence stages:(uint64_t)stages update:(bool)update {
  if(![(id)fence isKindOfClass:[NBFence class]]){[_commandBuffer refuse:@"foreign fence"];return;}
+ [self flushPodBatchReset:YES];
  ENCODE(NmbFence *handle=[(NBFence *)fence handle];
         [self check:update?nmb_encoder_update_fence(self->_handle,handle,stages):nmb_encoder_wait_fence(self->_handle,handle,stages)
                what:update?"updateFence":"waitForFence"]);
@@ -3767,8 +3965,24 @@ static inline void nbEncoderCleanup(__unsafe_unretained NBEncoder *e) {
   if([bound isKindOfClass:[NSArray class]])[self dumpBind:@[bound[0],@(offset)] index:index stage:stage];
  }
  if(drawStatsOn())[self noteState:kDSOffset key:stage<<8|(uint32_t)index object:nullptr value:offset];
- __unsafe_unretained NBEncoder *enc=self;
  const uint32_t idx=(uint32_t)index;
+ if((stage==1 || stage==2) && cmdBatchEnabled()) {
+  // Only deduplicate when slot is actively bound to a buffer (kind==1); unbound/bytes pass through for NoBufferAtIndex.
+  if(idx<31 && podDedupActive(_commandBuffer)) {
+   PodRenderState *st=ensurePodState(self);
+   auto &slot=st->buf[stage-1][idx];
+   if(slot.kind==1 && slot.offset==offset)return;
+   if(slot.kind==1)slot.offset=offset;
+  } else if(_podState && idx<31 && _podState->buf[stage-1][idx].kind==1) {
+   _podState->buf[stage-1][idx].offset=offset;
+  }
+  NmbBatchCmd cmd{};
+  cmd.op=NMB_BATCH_OP_SET_BUFFER_OFFSET;cmd.stage=(uint8_t)stage;cmd.index=idx;cmd.a=offset;
+  appendPodCmd(self,cmd);
+  return;
+ }
+ if(stage==3)[self flushPodBatchReset:YES];
+ __unsafe_unretained NBEncoder *enc=self;
  encodeLaterPinned(enc,[enc,stage,offset,idx]{
   encCheck(enc,nmb_encoder_set_buffer_offset(enc->_handle,stage,offset,idx),"setBufferOffset");
  },__func__,__LINE__,diagOn()?encodeCommandOf(self):0);
@@ -3851,6 +4065,7 @@ static inline bool feDedupEnabled() {
 @property(nonatomic) uint64_t passKey;   // colour 0 format | load << 16 | surface << 18 | big << 19
 @end
 @implementation NBRenderEncoder
+- (void)flushPodBatchReset:(BOOL)resetCache {flushPodState(self,resetCache!=NO);}
 - (void)noteDrawArea {
  if(!_targetW)return;
  if(_drawn[2]<=_drawn[0] || _drawn[3]<=_drawn[1]){memcpy(_drawn,_scissor,sizeof _drawn);return;}
@@ -3888,8 +4103,14 @@ static inline bool feDedupEnabled() {
  if(__builtin_expect(diagOn(),0))noteFormats(self.passKey|((uint64_t)((NBRenderPipeline *)state).stateFormat<<32));
  _hasPipeline=true;_lastPipeline=ptr;
  [self.commandBuffer own:state];
- __unsafe_unretained NBEncoder *enc=self;
  NmbRenderPipeline *pHandle=((NBRenderPipeline *)state).handle;
+ if(cmdBatchEnabled()) {
+  NmbBatchCmd cmd{};
+  cmd.op=NMB_BATCH_OP_SET_PIPELINE;cmd.handle=pHandle;
+  appendPodCmd(self,cmd);
+  return;
+ }
+ __unsafe_unretained NBEncoder *enc=self;
  encodeLaterPinned(enc,[enc,pHandle]{
   encCheck(enc,nmb_render_set_pipeline(enc->_handle,pHandle),"setRenderPipelineState");
  },__func__,__LINE__,diagOn()?encodeCommandOf(self):0);
@@ -3939,8 +4160,14 @@ static inline bool feDedupEnabled() {
  if(feDedupEnabled() && _hasDepthStencil && _lastDepthStencil==ptr)return;
  _hasDepthStencil=true;_lastDepthStencil=ptr;
  if(state)[self.commandBuffer own:state];
- __unsafe_unretained NBEncoder *enc=self;
  NmbDepthStencil *dHandle=state?((NBDepthStencil *)state).handle:nullptr;
+ if(cmdBatchEnabled()) {
+  NmbBatchCmd cmd{};
+  cmd.op=NMB_BATCH_OP_SET_DEPTH_STENCIL;cmd.handle=dHandle;
+  appendPodCmd(self,cmd);
+  return;
+ }
+ __unsafe_unretained NBEncoder *enc=self;
  encodeLaterPinned(enc,[enc,dHandle]{
   encCheck(enc,nmb_render_set_depth_stencil(enc->_handle,dHandle),"setDepthStencilState");
  },__func__,__LINE__,diagOn()?encodeCommandOf(self):0);
@@ -3954,6 +4181,12 @@ static inline bool feDedupEnabled() {
  if(drawStatsOn())[self noteState:kDSViewport key:0 object:nullptr value:hashBytes(values.data(),sizeof values)];
  if(feDedupEnabled() && _hasViewport1 && memcmp(_lastViewport1,bits,sizeof bits)==0)return;
  memcpy(_lastViewport1,bits,sizeof bits);_hasViewport1=true;
+ if(cmdBatchEnabled()) {
+  NmbBatchCmd cmd{};
+  cmd.op=NMB_BATCH_OP_SET_VIEWPORT;
+  appendPodCmdArena(self,cmd,values.data(),sizeof values);
+  return;
+ }
  __unsafe_unretained NBEncoder *enc=self;
  encodeLaterPinned(enc,[enc,values]{
   encCheck(enc,nmb_render_set_viewport(enc->_handle,values.data()),"setViewport");
@@ -3968,6 +4201,7 @@ static inline bool feDedupEnabled() {
   double *dst=values.data()+i*6;
   dst[0]=v[i].originX;dst[1]=v[i].originY;dst[2]=v[i].width;dst[3]=v[i].height;dst[4]=v[i].znear;dst[5]=v[i].zfar;
  }
+ [self flushPodBatchReset:YES];
  ENCODE([self check:nmb_render_set_viewports(self.handle,values.data(),count) what:"setViewports"]);
 }
 - (void)setScissorRects:(const MTLScissorRect *)r count:(NSUInteger)count {
@@ -3980,6 +4214,7 @@ static inline bool feDedupEnabled() {
   uint64_t *dst=values.data()+i*4;
   dst[0]=r[i].x;dst[1]=r[i].y;dst[2]=r[i].width;dst[3]=r[i].height;
  }
+ [self flushPodBatchReset:YES];
  ENCODE([self check:nmb_render_set_scissors(self.handle,values.data(),count) what:"setScissorRects"]);
 }
 - (void)setScissorRect:(MTLScissorRect)r {
@@ -3991,6 +4226,12 @@ static inline bool feDedupEnabled() {
  if(feDedupEnabled() && _hasScissor1 && memcmp(_lastScissor1,values.data(),sizeof _lastScissor1)==0)return;
  [self noteScissor:&r count:1];
  memcpy(_lastScissor1,values.data(),sizeof _lastScissor1);_hasScissor1=true;
+ if(cmdBatchEnabled()) {
+  NmbBatchCmd cmd{};
+  cmd.op=NMB_BATCH_OP_SET_SCISSOR;
+  appendPodCmdArena(self,cmd,values.data(),sizeof values);
+  return;
+ }
  __unsafe_unretained NBEncoder *enc=self;
  encodeLaterPinned(enc,[enc,values]{
   encCheck(enc,nmb_render_set_scissor(enc->_handle,values.data()),"setScissorRect");
@@ -4003,6 +4244,13 @@ static inline bool feDedupEnabled() {
  if(dumpMaybe(self.commandBuffer) && dumpShown(self.dumpDraws+1))dumpLine(self.commandBuffer,[NSString stringWithFormat:@"pass %u cull %llu winding %llu fill %llu",self.commandBuffer.dumpPasses,
                                                  cull,winding,fill]);
  if(drawStatsOn())[self noteState:kDSOther key:UINT32_MAX object:nullptr value:0];
+ if(cmdBatchEnabled() && fill<=UINT32_MAX) {
+  NmbBatchCmd cmd{};
+  cmd.op=NMB_BATCH_OP_SET_RASTER;cmd.a=cull;cmd.b=winding;cmd.c=(uint32_t)fill;
+  appendPodCmd(self,cmd);
+  return;
+ }
+ if(cmdBatchEnabled())[self flushPodBatchReset:YES];
  __unsafe_unretained NBEncoder *enc=self;
  encodeLaterPinned(enc,[enc,cull,winding,fill]{
   encCheck(enc,nmb_render_set_raster(enc->_handle,cull,winding,fill),"raster state");
@@ -4024,14 +4272,33 @@ static inline bool feDedupEnabled() {
  _triangleFillMode=v;[self raster];
 }
 - (void)setDepthBias:(float)bias slopeScale:(float)slope clamp:(float)clamp {
- if(drawStatsOn())[self noteState:kDSOther key:UINT32_MAX object:nullptr value:0];ENCODE([self check:nmb_render_set_depth_bias(self.handle,bias,slope,clamp) what:"setDepthBias"]);
+ if(drawStatsOn())[self noteState:kDSOther key:UINT32_MAX object:nullptr value:0];
+ if(cmdBatchEnabled()) {
+  uint32_t b0,b1,b2;memcpy(&b0,&bias,4);memcpy(&b1,&slope,4);memcpy(&b2,&clamp,4);
+  if(podDedupActive(self.commandBuffer)) {
+   PodRenderState *st=ensurePodState(self);
+   if(st->hasDepthBias && st->biasBits[0]==b0 && st->biasBits[1]==b1 && st->biasBits[2]==b2)return;
+   st->biasBits[0]=b0;st->biasBits[1]=b1;st->biasBits[2]=b2;st->hasDepthBias=true;
+  }
+  NmbBatchCmd cmd{};
+  cmd.op=NMB_BATCH_OP_SET_DEPTH_BIAS;cmd.c=b0;cmd.d=b1;cmd.e=b2;
+  appendPodCmd(self,cmd);
+  return;
+ }
+ ENCODE([self check:nmb_render_set_depth_bias(self.handle,bias,slope,clamp) what:"setDepthBias"]);
 }
-- (void)setLineWidth:(float)width {ENCODE([self check:nmb_render_set_line_width(self.handle,width) what:"setLineWidth"]);}
+- (void)setLineWidth:(float)width {[self flushPodBatchReset:YES];ENCODE([self check:nmb_render_set_line_width(self.handle,width) what:"setLineWidth"]);}
 - (void)setDepthClipMode:(MTLDepthClipMode)mode {
  const uint64_t v=(uint64_t)mode;
  if(feDedupEnabled() && v<=MTLDepthClipModeClamp && _depthClipMode==v && !drawStatsOn() && !dumpMaybe(self.commandBuffer))return;
  _depthClipMode=v;
  if(drawStatsOn())[self noteState:kDSOther key:UINT32_MAX object:nullptr value:v];
+ if(cmdBatchEnabled()) {
+  NmbBatchCmd cmd{};
+  cmd.op=NMB_BATCH_OP_SET_DEPTH_CLIP;cmd.a=v;
+  appendPodCmd(self,cmd);
+  return;
+ }
  __unsafe_unretained NBRenderEncoder *enc=self;
  encodeLaterPinned(enc,[enc,v]{
   encCheck(enc,nmb_render_set_depth_clip_mode(enc->_handle,v),"setDepthClipMode");
@@ -4047,6 +4314,7 @@ static uint64_t updateSingleSampleStoreAction(__unsafe_unretained NBEncoder *enc
  return wantCopy?(uint64_t)MTLStoreActionStore:action;
 }
 - (void)setColorStoreAction:(MTLStoreAction)action atIndex:(NSUInteger)index {
+ [self flushPodBatchReset:YES];
  const uint64_t rawAction=(uint64_t)action;
  const uint32_t slot=(uint32_t)index;
  __unsafe_unretained NBRenderEncoder *enc=self;
@@ -4056,6 +4324,7 @@ static uint64_t updateSingleSampleStoreAction(__unsafe_unretained NBEncoder *enc
  },__func__,__LINE__,diagOn()?encodeCommandOf(self):0);
 }
 - (void)setDepthStoreAction:(MTLStoreAction)action {
+ [self flushPodBatchReset:YES];
  const uint64_t rawAction=(uint64_t)action;
  __unsafe_unretained NBRenderEncoder *enc=self;
  encodeLaterPinned(enc,[enc,rawAction]{
@@ -4064,6 +4333,7 @@ static uint64_t updateSingleSampleStoreAction(__unsafe_unretained NBEncoder *enc
  },__func__,__LINE__,diagOn()?encodeCommandOf(self):0);
 }
 - (void)setStencilStoreAction:(MTLStoreAction)action {
+ [self flushPodBatchReset:YES];
  const uint64_t rawAction=(uint64_t)action;
  __unsafe_unretained NBRenderEncoder *enc=self;
  encodeLaterPinned(enc,[enc,rawAction]{
@@ -4075,6 +4345,7 @@ static uint64_t updateSingleSampleStoreAction(__unsafe_unretained NBEncoder *enc
 - (void)setDepthStoreActionOptions:(MTLStoreActionOptions)options {(void)options;}
 - (void)setStencilStoreActionOptions:(MTLStoreActionOptions)options {(void)options;}
 - (void)setVisibilityResultMode:(MTLVisibilityResultMode)mode offset:(NSUInteger)offset {
+ [self flushPodBatchReset:YES];
  ENCODE([self check:nmb_render_set_visibility_mode(self.handle,mode,offset) what:"setVisibilityResultMode"]);
 }
 - (void)setFragmentTexture:(id<MTLTexture>)t atTextureIndex:(NSUInteger)ti samplerState:(id<MTLSamplerState>)s atSamplerIndex:(NSUInteger)si {
@@ -4102,23 +4373,51 @@ static uint64_t updateSingleSampleStoreAction(__unsafe_unretained NBEncoder *enc
  for(NSUInteger k=0;k<r.length;k++)[self sampler:s[k] index:r.location+k stage:3];
 }
 - (void)setThreadgroupMemoryLength:(NSUInteger)length offset:(NSUInteger)offset atIndex:(NSUInteger)index {
+ [self flushPodBatchReset:YES];
  ENCODE([self check:nmb_render_set_threadgroup_memory_length(self.handle,length,offset,(uint32_t)index) what:"setThreadgroupMemoryLength"]);
 }
 - (void)dispatchThreadsPerTile:(MTLSize)size {
+ [self flushPodBatchReset:YES];
  const uint64_t threads[3]={size.width,size.height,size.depth};gTileDispatches++;
  ENCODE([self check:nmb_render_dispatch_threads_per_tile(self.handle,threads) what:"dispatchThreadsPerTile"]);
 }
 - (void)dispatchThreadsPerTile:(MTLSize)size inRegion:(MTLRegion)region {
+ [self flushPodBatchReset:YES];
  const uint64_t threads[3]={size.width,size.height,size.depth};
  const uint64_t words[6]={region.origin.x,region.origin.y,region.origin.z,region.size.width,region.size.height,region.size.depth};gTileDispatches++;
  ENCODE([self check:nmb_render_dispatch_threads_per_tile_in_region(self.handle,threads,words) what:"dispatchThreadsPerTile"]);
 }
-- (void)setStencilReferenceValue:(uint32_t)v {if(drawStatsOn())[self noteState:kDSOther key:UINT32_MAX object:nullptr value:0];ENCODE([self check:nmb_render_set_stencil_reference(self.handle,v,v) what:"setStencilReferenceValue"]);}
+- (void)setStencilReferenceValue:(uint32_t)v {[self setStencilFrontReferenceValue:v backReferenceValue:v];}
 - (void)setStencilFrontReferenceValue:(uint32_t)f backReferenceValue:(uint32_t)b {
- if(drawStatsOn())[self noteState:kDSOther key:UINT32_MAX object:nullptr value:0];ENCODE([self check:nmb_render_set_stencil_reference(self.handle,f,b) what:"setStencilReferenceValues"]);
+ if(drawStatsOn())[self noteState:kDSOther key:UINT32_MAX object:nullptr value:0];
+ if(cmdBatchEnabled()) {
+  if(podDedupActive(self.commandBuffer)) {
+   PodRenderState *st=ensurePodState(self);
+   if(st->hasStencilRef && st->stencilFront==f && st->stencilBack==b)return;
+   st->stencilFront=f;st->stencilBack=b;st->hasStencilRef=true;
+  }
+  NmbBatchCmd cmd{};
+  cmd.op=NMB_BATCH_OP_SET_STENCIL_REF;cmd.c=f;cmd.d=b;
+  appendPodCmd(self,cmd);
+  return;
+ }
+ ENCODE([self check:nmb_render_set_stencil_reference(self.handle,f,b) what:"setStencilReferenceValues"]);
 }
 - (void)setBlendColorRed:(float)r green:(float)g blue:(float)b alpha:(float)a {
- const std::array<float,4> c={r,g,b,a};if(drawStatsOn())[self noteState:kDSOther key:UINT32_MAX object:nullptr value:0];ENCODE([self check:nmb_render_set_blend_color(self.handle,c.data()) what:"setBlendColor"]);
+ const std::array<float,4> c={r,g,b,a};if(drawStatsOn())[self noteState:kDSOther key:UINT32_MAX object:nullptr value:0];
+ if(cmdBatchEnabled()) {
+  uint32_t bits[4];memcpy(bits,c.data(),sizeof bits);
+  if(podDedupActive(self.commandBuffer)) {
+   PodRenderState *st=ensurePodState(self);
+   if(st->hasBlendColor && memcmp(st->blendBits,bits,sizeof bits)==0)return;
+   memcpy(st->blendBits,bits,sizeof bits);st->hasBlendColor=true;
+  }
+  NmbBatchCmd cmd{};
+  cmd.op=NMB_BATCH_OP_SET_BLEND_COLOR;cmd.c=bits[0];cmd.d=bits[1];cmd.e=bits[2];cmd.f=bits[3];
+  appendPodCmd(self,cmd);
+  return;
+ }
+ ENCODE([self check:nmb_render_set_blend_color(self.handle,c.data()) what:"setBlendColor"]);
 }
 // NATIVE_METAL_SKIP_DRAWS=PASS:FIRST:LAST: every command buffer's render pass PASS (counted from 1) leaves out its draws FIRST..LAST
 // (counted from 1), to find which draws make what a frame shows.
@@ -4138,8 +4437,14 @@ static uint64_t updateSingleSampleStoreAction(__unsafe_unretained NBEncoder *enc
  gDraws++;self.commandBuffer->encodedWork.draws++;if(drawStatsOn())[self noteDraw];[self noteDrawArea];
  if(dumpMaybe(self.commandBuffer))[self dumpDraw:[NSString stringWithFormat:@"prim %lu start %lu count %lu instances %lu base %lu",(unsigned long)t,(unsigned long)s,(unsigned long)n,
                  (unsigned long)i,(unsigned long)b]];
- __unsafe_unretained NBEncoder *enc=self;
  const uint32_t su=(uint32_t)s,nu=(uint32_t)n,iu=(uint32_t)i,bu=(uint32_t)b;
+ if(cmdBatchEnabled()) {
+  NmbBatchCmd cmd{};
+  cmd.op=NMB_BATCH_OP_DRAW;cmd.a=t;cmd.c=su;cmd.d=nu;cmd.e=iu;cmd.f=bu;
+  appendPodCmd(self,cmd);
+  return;
+ }
+ __unsafe_unretained NBEncoder *enc=self;
  encodeLaterPinned(enc,[enc,t,su,nu,iu,bu]{
   encCheck(enc,nmb_render_draw(enc->_handle,t,su,nu,iu,bu),"drawPrimitives");
  },__func__,__LINE__,diagOn()?encodeCommandOf(self):0);
@@ -4169,10 +4474,18 @@ static uint64_t updateSingleSampleStoreAction(__unsafe_unretained NBEncoder *enc
                    (unsigned long)i,(long)v,(unsigned long)bi]];
   } else [self dumpDraw:@"indexed"];
  }
- __unsafe_unretained NBEncoder *enc=self;
  NmbBuffer *bHandle=((NBBuffer *)b).handle;
  const uint32_t nu=(uint32_t)n,iu=(uint32_t)i,biu=(uint32_t)bi;
  const int32_t vi=(int32_t)v;
+ if(cmdBatchEnabled() && (uint64_t)k<=UINT32_MAX) {
+  NmbBatchCmd cmd{};
+  cmd.op=NMB_BATCH_OP_DRAW_INDEXED;cmd.index=(uint32_t)k;cmd.handle=bHandle;
+  cmd.a=t;cmd.b=o;cmd.c=nu;cmd.d=iu;cmd.e=(uint32_t)vi;cmd.f=biu;
+  appendPodCmd(self,cmd);
+  return;
+ }
+ if(cmdBatchEnabled())[self flushPodBatchReset:YES];
+ __unsafe_unretained NBEncoder *enc=self;
  encodeLaterPinned(enc,[enc,t,nu,k,bHandle,o,iu,vi,biu]{
   encCheck(enc,nmb_render_draw_indexed(enc->_handle,t,nu,k,bHandle,o,iu,vi,biu),"drawIndexedPrimitives");
  },__func__,__LINE__,diagOn()?encodeCommandOf(self):0);
@@ -4193,6 +4506,7 @@ static uint64_t updateSingleSampleStoreAction(__unsafe_unretained NBEncoder *enc
  if(dumpMaybe(self.commandBuffer))[self dumpDraw:[NSString stringWithFormat:@"prim %lu indirect offset %lu",(unsigned long)t,(unsigned long)io]];
  __unsafe_unretained NBEncoder *enc=self;
  NmbBuffer *ibHandle=((NBBuffer *)ib).handle;
+ [self flushPodBatchReset:YES];
  encodeLaterPinned(enc,[enc,t,ibHandle,io]{
   encCheck(enc,nmb_render_draw_indirect(enc->_handle,t,ibHandle,io),"drawPrimitives:indirectBuffer:");
  },__func__,__LINE__,diagOn()?encodeCommandOf(self):0);
@@ -4210,6 +4524,7 @@ static uint64_t updateSingleSampleStoreAction(__unsafe_unretained NBEncoder *enc
                  (unsigned long)t,(unsigned long)k,(unsigned long)o,(unsigned long)io]];
  __unsafe_unretained NBEncoder *enc=self;
  NmbBuffer *bHandle=((NBBuffer *)b).handle,*ibHandle=((NBBuffer *)ib).handle;
+ [self flushPodBatchReset:YES];
  encodeLaterPinned(enc,[enc,t,k,bHandle,o,ibHandle,io]{
   encCheck(enc,nmb_render_draw_indexed_indirect(enc->_handle,t,k,bHandle,o,ibHandle,io),"drawIndexedPrimitives:indirectBuffer:");
  },__func__,__LINE__,diagOn()?encodeCommandOf(self):0);
@@ -4226,9 +4541,11 @@ static uint64_t updateSingleSampleStoreAction(__unsafe_unretained NBEncoder *enc
 }
 - (void)setTessellationFactorBuffer:(id<MTLBuffer>)b offset:(NSUInteger)o instanceStride:(NSUInteger)stride {
  if(![self own:b what:@"tessellation factor buffer"])return;
+ [self flushPodBatchReset:YES];
  ENCODE([self check:nmb_render_set_tessellation_factor_buffer(self.handle,b?[(NBBuffer *)b handle]:nullptr,o,stride) what:"setTessellationFactorBuffer"]);
 }
 - (void)setTessellationFactorScale:(float)scale {
+ [self flushPodBatchReset:YES];
  ENCODE([self check:nmb_render_set_tessellation_factor_scale(self.handle,scale) what:"setTessellationFactorScale"]);
 }
 - (void)patches:(NSUInteger)points start:(NSUInteger)start count:(NSUInteger)count patchIndex:(id<MTLBuffer>)pi offset:(NSUInteger)po
@@ -4238,6 +4555,7 @@ static uint64_t updateSingleSampleStoreAction(__unsafe_unretained NBEncoder *enc
  gDraws++;self.commandBuffer->encodedWork.draws++;if(drawStatsOn())[self noteDraw];[self noteDrawArea];
  if(dumpMaybe(self.commandBuffer))[self dumpDraw:[NSString stringWithFormat:@"patches %lu start %lu count %lu instances %lu base %lu%@",(unsigned long)points,(unsigned long)start,
                  (unsigned long)count,(unsigned long)instances,(unsigned long)base,ib?@" indirect":@""]];
+ [self flushPodBatchReset:YES];
  ENCODE([self check:nmb_render_draw_patches(self.handle,(uint32_t)points,(uint32_t)start,(uint32_t)count,pi?[(NBBuffer *)pi handle]:nullptr,po,
      ci?[(NBBuffer *)ci handle]:nullptr,co,(uint32_t)instances,(uint32_t)base,ib?[(NBBuffer *)ib handle]:nullptr,io) what:"drawPatches"]);
 }
@@ -4939,7 +5257,7 @@ static char kUserDictionaryKey;
    if(!texture.hasSurfaceSeed || texture.lastSurfaceSeed!=seed) {
     texture.hasSurfaceSeed=YES;texture.lastSurfaceSeed=seed;
     NmbTexture *tHandle=texture.handle;
-    if(!gEncodeThread || onEncodeQueue()) nmb_texture_set_surface_seed(tHandle,seed);
+    if(!encodeThreadEnabled() || onEncodeQueue()) nmb_texture_set_surface_seed(tHandle,seed);
     else encodeLater([tHandle,seed]{nmb_texture_set_surface_seed(tHandle,seed);},__func__,__LINE__,0);
    }
   }
@@ -5078,8 +5396,9 @@ static char kUserDictionaryKey;
  m47_pool::initOnce();
  NBRenderEncoder *encoder=[NBRenderEncoder new];
  encoder.commandBuffer=self;
+ _activeRenderEncoder=encoder;
  if(!resolveCopies.empty())encoder->_resolveCopies=new std::vector<SingleSampleCopy>(std::move(resolveCopies));
- if(!gEncodeThread || onEncodeQueue()) {
+ if(!encodeThreadEnabled() || onEncodeQueue()) {
   NmbEncoder *eh=nmb_render_encoder_new(handle,&pass);
   if(!eh)[self refuse:[NSString stringWithFormat:@"renderCommandEncoder: %@",lastError()]];
   encoder->_handle=eh;
@@ -5182,8 +5501,15 @@ static char kUserDictionaryKey;
  // Run on the runtime's scheduled-handler thread, preserving its ordering and own-wait
  // deadlock checks. The queue's completionQueue routes completed handlers only.
  if(leave){
-  for(MTLCommandBufferHandler block in handlers)block((id<MTLCommandBuffer>)self);
-  dispatch_group_leave(self->_schedulingHandlers);
+  if(__builtin_expect(tInSingleConsumerCommit && handlers.count>0,0)) {
+   dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE,0),^{
+    for(MTLCommandBufferHandler block in handlers)block((id<MTLCommandBuffer>)self);
+    dispatch_group_leave(self->_schedulingHandlers);
+   });
+  } else {
+   for(MTLCommandBufferHandler block in handlers)block((id<MTLCommandBuffer>)self);
+   dispatch_group_leave(self->_schedulingHandlers);
+  }
  }
 }
 // After completion (or a refusal): invalidate the CPU's view of imported surfaces, then completed handlers, once.
@@ -5278,6 +5604,7 @@ static char kUserDictionaryKey;
 - (void)commit {
  MetalTimeScope mtlScope;
  if(self.committed){NBLOG(@"native-metal: commit twice");return;}
+ if(_activeRenderEncoder){[(NBEncoder *)_activeRenderEncoder flushPodBatchReset:YES];_activeRenderEncoder=nil;}
  self.committed=YES;
  self.committedUs=nowUs();
  commitCpu=threadCpuUs();commitTid=threadIdLow();
@@ -5357,8 +5684,12 @@ static char kUserDictionaryKey;
   const bool capture=appIndex && range.first && appIndex>=range.first && appIndex<(uint64_t)range.first+range.second;
   if(capture && dumpAtPassEnd()){self.dumpAppIndex=appIndex;dumpReadback(self,appIndex);}
   frontStage(traceNumber,self.commitIndex,6);
-  if(nmb_command_buffer_on_completed(_handle,completed,context) &&
-     nmb_command_buffer_on_scheduled(_handle,scheduled,context) && nmb_command_buffer_commit(_handle)) {
+  const bool prevInline=tInSingleConsumerCommit;
+  if(singleConsumerEnabled())tInSingleConsumerCommit=true;
+  const bool commitOk=nmb_command_buffer_on_completed(_handle,completed,context) &&
+     nmb_command_buffer_on_scheduled(_handle,scheduled,context) && nmb_command_buffer_commit(_handle);
+  tInSingleConsumerCommit=prevInline;
+  if(commitOk) {
    frontStage(traceNumber,self.commitIndex,7);
    self.submitted=YES;
    if(capture && !dumpAtPassEnd())dumpReadback(self,appIndex);
@@ -7495,7 +7826,7 @@ static void phase1WriteCpuProfJsonLocked(mode_t mode) {
   if(n>0) at+=(size_t)n<(cap-at)?(size_t)n:(cap-at-1);
  };
  static const char *const kTierNames[4]={"p1_8","p9_50","p51_110","p111_plus"};
- app("{\"schema\":1,\"uptime_us\":%llu,\"encode_thread\":%u,\"tiers\":[",(ull)nowUs(),gEncodeThread?1u:0u);
+ app("{\"schema\":1,\"uptime_us\":%llu,\"encode_thread\":%u,\"tiers\":[",(ull)nowUs(),encodeThreadEnabled()?1u:0u);
  for(unsigned i=0;i<4;++i) {
   const CpuProfTier &t=tiers[i];
   app("%s{\"name\":\"%s\",\"sub\":%llu,\"pass\":%llu,\"beg\":%llu,\"drw\":%llu,\"set\":%llu,\"bar\":%llu,"
