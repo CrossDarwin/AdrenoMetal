@@ -725,7 +725,12 @@ static bool logGpuOn() {static const bool on=getenv("SHENG_LOG_GPU")!=nullptr;re
 // and the context's loss mask, not here). End it once its completed handlers have seen the error; launchd starts it
 // again, SpringBoard with it, and the screen comes back at the lock screen. Other clients get AccessRevoked and decide.
 static bool isRenderServer() {return nativeIsRenderServer();}
+static std::atomic<uint64_t> gImportAbaEpoch{1};
+static inline void bumpImportAbaEpoch() {
+ gImportAbaEpoch.fetch_add(1,std::memory_order_acq_rel);
+}
 static void endRenderServerAfterGpuLoss() {
+ bumpImportAbaEpoch();
  static std::atomic<bool> ending{false};
  if(!isRenderServer() || ending.exchange(true))return;
  NBLOG(@"native-metal: the render server's GPU context is lost; ending %s so launchd starts it again",NATIVE_RENDER_SERVER);
@@ -1462,10 +1467,15 @@ static uint64_t trimTurnipBoCache(uint64_t maxAgeS) {
   }
  });
  uint64_t freed=cacheTrim ? cacheTrim(maxAgeS) : 0;
- if(importTrim) freed+=importTrim(maxAgeS);
+ if(importTrim) {
+  const uint64_t importFreed=importTrim(maxAgeS);
+  if(maxAgeS==0 || importFreed>0)bumpImportAbaEpoch();
+  freed+=importFreed;
+ }
  return freed;
 }
 extern "C" uint64_t native_bridge_metal_relieve_memory(void) {
+ bumpImportAbaEpoch();
  trimHeldImports(true);
  const uint64_t discarded=native_bridge_metal_purge(0,0);
  const size_t released=gDevice ? nmb_device_release_kept_memory(gDevice) : 0;
@@ -1523,7 +1533,10 @@ static void watchImportPressure() {
     dispatch_source_set_event_handler(pollTimer,^{
      vm_statistics64_data_t vm{};
      mach_msg_type_number_t count=HOST_VM_INFO64_COUNT;
-     if(host_statistics64(mach_host_self(),HOST_VM_INFO64,(host_info64_t)&vm,&count)==KERN_SUCCESS) {
+     mach_port_t host=mach_host_self();
+     kern_return_t kr=host_statistics64(host,HOST_VM_INFO64,(host_info64_t)&vm,&count);
+     mach_port_deallocate(mach_task_self(),host);
+     if(kr==KERN_SUCCESS) {
       const uint64_t freeBytes=(uint64_t)(vm.free_count+vm.speculative_count)*vm_page_size;
       if(freeBytes<(256ull<<20)) {
        gPressureEvents[0]++;
@@ -1570,13 +1583,16 @@ static NBBuffer *surfaceBuffer(IOSurfaceRef surface,void *base,size_t bytes) {
  static void (*importCtxPush)(const void *,void *,void (*)(void *),void (*)(void *));
  static void (*importCtxPop)(void);
  static dispatch_once_t importCtxOnce;
- static std::atomic<uint64_t> gImportAbaEpoch{1};
  auto importReuseEnvOn=[]() -> bool {
   static int c=-1; int v=__atomic_load_n(&c,__ATOMIC_RELAXED);
   if(__builtin_expect(v<0,0)){const char *e=getenv("TU_DARWIN_IMPORT_REUSE");v=(e&&strcmp(e,"1")==0)?1:0;__atomic_store_n(&c,v,__ATOMIC_RELAXED);}
   return v!=0;
  };
- bool pushedImportCtx=false;
+ struct ImportCtxGuard {
+  void (*pop)(void)=nullptr;
+  void reset() { if(pop){void (*fn)(void)=pop;pop=nullptr;fn();} }
+  ~ImportCtxGuard() { reset(); }
+ } importCtxGuard;
  if(importReuseEnvOn()) {
   dispatch_once(&importCtxOnce,^{
    if(!gLoaderPath.empty()) {
@@ -1599,15 +1615,15 @@ static NBBuffer *surfaceBuffer(IOSurfaceRef surface,void *base,size_t bytes) {
    ik.tiling_modifier=0;ik.compression=0;
    ik.owner_pid=(uint32_t)getpid();
    ik.asid_or_device=(uint64_t)(uintptr_t)gDevice;
-   ik.aba_epoch=gImportAbaEpoch.load(std::memory_order_relaxed);
+   ik.aba_epoch=gImportAbaEpoch.load(std::memory_order_acquire);
    auto retainSurf=[](void *p){if(p)CFRetain((CFTypeRef)p);};
    auto releaseSurf=[](void *p){if(p)CFRelease((CFTypeRef)p);};
    importCtxPush(&ik,(void *)surface,retainSurf,releaseSurf);
-   pushedImportCtx=true;
+   importCtxGuard.pop=importCtxPop;
   }
  }
  NmbBuffer *handle=nmb_buffer_new_no_copy_releasing(gDevice,base,bytes,MTLResourceStorageModeShared,releaseSurface,(void *)CFRetain(surface));
- if(pushedImportCtx)importCtxPop();
+ importCtxGuard.reset();
  if(!handle){CFRelease(surface);NBLOG(@"native-metal: surface import refused: %@",lastError());return nil;}
  // M4.8 P0-B1: register live IOSurfaceGetSeed reader; surface is retained until releaseSurface runs
  // strictly after m2v unregisters the VkDeviceMemory in free_own().
@@ -1732,19 +1748,28 @@ static dispatch_semaphore_t asyncPsoSlots() {
 }
 // Bounds concurrent pipeline builds to <=2 on a USER_INITIATED concurrent queue and releases the
 // slot before invoking the completion handler so nested async PSO waits cannot deadlock.
-static void runAsyncPso(void (^build)(void),void (^deliver)(void)) {
+static void runAsyncPso(void (^build)(void),void (^deliver)(NSError *excError)) {
  void (^buildCopy)(void)=[build copy];
- void (^deliverCopy)(void)=[deliver copy];
+ void (^deliverCopy)(NSError *)=[deliver copy];
  dispatch_async(asyncPsoFeederQueue(),^{
   dispatch_semaphore_wait(asyncPsoSlots(),DISPATCH_TIME_FOREVER);
   dispatch_async(asyncPsoWorkerQueue(),^{
    @autoreleasepool {
+    NSError *excError=nil;
     @try {
      buildCopy();
+    } @catch (NSException *exc) {
+     NSString *msg=[NSString stringWithFormat:@"async pipeline exception %@: %@",
+                    exc.name?:@"NSException",exc.reason?:@"unknown"];
+     excError=[NSError errorWithDomain:MTLLibraryErrorDomain code:MTLLibraryErrorInternal
+                              userInfo:@{NSLocalizedDescriptionKey:msg}];
+    } @catch (id) {
+     excError=[NSError errorWithDomain:MTLLibraryErrorDomain code:MTLLibraryErrorInternal
+                              userInfo:@{NSLocalizedDescriptionKey:@"async pipeline threw ObjC exception"}];
     } @finally {
      dispatch_semaphore_signal(asyncPsoSlots());
     }
-    deliverCopy();
+    if(deliverCopy)deliverCopy(excError);
    }
   });
  });
@@ -2741,6 +2766,7 @@ static void dumpSurfacesOnce(NSSet *textures,NSSet *owners) {
 - (void)watchTexture:(NBTexture *)texture;
 @property(nonatomic,strong) dispatch_group_t handlers;
 @property(nonatomic,strong) dispatch_group_t schedulingHandlers;
+@property(nonatomic,strong) dispatch_group_t runtimeFinished;
 @property(nonatomic) BOOL completionDelivered;
 // NATIVE_METAL_DUMP_CB: the textures this command buffer wrote, met while it was encoded (dumpTargets), the render pass's attachments
 // waiting for their encoder (dumpPending), how many passes and kernels it encoded so far, and whether it is the plugin's own readback.
@@ -2912,7 +2938,20 @@ static inline bool encodeThreadEnabled() {
  if(__builtin_expect(singleConsumerEnabled(),0))return false;
  return gEncodeThread;
 }
-static thread_local bool tInSingleConsumerCommit=false;
+// The runtime's thread-local handler guard does not travel with callbacks delivered by GCD.
+static thread_local const void *nbCallbackCommand;
+static thread_local bool nbSchedulingCallback;
+struct NBCallbackScope {
+ const void *previous;
+ bool wasScheduling;
+ NBCallbackScope(NBCommandBuffer *command,bool scheduling):previous(nbCallbackCommand),wasScheduling(nbSchedulingCallback) {
+  nbCallbackCommand=(__bridge const void *)command;nbSchedulingCallback=scheduling;
+ }
+ ~NBCallbackScope(){nbCallbackCommand=previous;nbSchedulingCallback=wasScheduling;}
+};
+static bool callbackWouldBlock(dispatch_group_t group) {
+ return nbCallbackCommand && dispatch_group_wait(group,DISPATCH_TIME_NOW)!=0;
+}
 
 // M4.7 Switch S1: Lock-free ulock wait primitives (ChangeWord + UL_UNFAIR_LOCK OwnedWord with RT turnstile donation)
 // and lock-free MPSC HandoffQueue (ported from ios-on-switch-lmao TegraGM20BMetal).
@@ -5197,6 +5236,7 @@ static char kUserDictionaryKey;
 - (void)setResponsibleTaskIDs:(const void *)ids count:(NSUInteger)count {(void)ids;(void)count;}
 - (instancetype)init {
  if((self=[super init])){_schedulingDelivered=false;_scheduledHandlers=[NSMutableArray array];_completedHandlers=[NSMutableArray array];_surfaces=[NSMutableSet set];_resourceOwners=[NSMutableSet set];_handlers=dispatch_group_create();_schedulingHandlers=dispatch_group_create();}
+ if(self && singleConsumerEnabled())_runtimeFinished=dispatch_group_create();
  if(self){traceNumber=++gFrameNumber;createdUs=nowUs();createCpu=threadCpuUs();createTid=threadIdLow();earlyEligible=onRenderServerThread();if(earlyEligible){pthread_t none=nullptr;gEncodeReference.compare_exchange_strong(none,pthread_self());traceThread(1);}frontStage(traceNumber,0,1);}
  if(self && cpuProfOn()) {
   _cpuProf.active=true;
@@ -5271,17 +5311,27 @@ static char kUserDictionaryKey;
  if([what rangeOfString:@"MadeBeforeRecovery"].location!=NSNotFound)endRenderServerAfterGpuLoss();
 }
 - (MTLCommandBufferStatus)status {
+ std::unique_lock<std::mutex> handleLock(gRuntimeHandleLock,std::defer_lock);
+ if(_runtimeFinished)handleLock.lock();
  if(self.failedLocally)return MTLCommandBufferStatusError;
  // The runtime submits on the committing thread: a commit that submits its own last batch runs the scheduled handlers before
  // nmb_command_buffer_commit returns, and Metal's status reads Scheduled inside them (as its wait returns after them); the frontend's
  // own `submitted` is only set after the call, so the runtime's status answers once scheduling has been delivered.
  if(self.committed && !self.submitted && !_schedulingDelivered)return MTLCommandBufferStatusCommitted;
- return (MTLCommandBufferStatus)nmb_command_buffer_status(_handle);
+ const auto reported=(MTLCommandBufferStatus)nmb_command_buffer_status(_handle);
+ if(nbSchedulingCallback && nbCallbackCommand==(__bridge const void *)self && reported!=MTLCommandBufferStatusError)
+  return MTLCommandBufferStatusScheduled;
+ return reported;
 }
 - (NSError *)error {
  if(self.failedLocally)return nbError(self.encodeFailure);
  if(!self.submitted)return nil;
  if(self.status!=MTLCommandBufferStatusError)return nil;
+ std::unique_lock<std::mutex> handleLock(gRuntimeHandleLock,std::defer_lock);
+ if(_runtimeFinished){
+  handleLock.lock();
+  if(self.failedLocally)return nbError(self.encodeFailure);
+ }
  char text[512]={};nmb_command_buffer_error(_handle,text,sizeof text);
  uint64_t code=nmb_command_buffer_metal_error_code(_handle);
 #if TARGET_OS_IPHONE
@@ -5587,7 +5637,9 @@ static char kUserDictionaryKey;
   if(_schedulingDelivered)already=true;
   else [_scheduledHandlers addObject:copy];
  }
- if(already)dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT,0),^{copy((id<MTLCommandBuffer>)self);});
+ if(already)dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT,0),^{
+  NBCallbackScope callback(self->_runtimeFinished?self:nil,true);copy((id<MTLCommandBuffer>)self);
+ });
 }
 - (void)addCompletedHandler:(MTLCommandBufferHandler)block {
  if(!block)return;
@@ -5600,7 +5652,7 @@ static char kUserDictionaryKey;
  }
  if(already){
   dispatch_queue_t queue=_queue.completionQueue?:dispatch_get_global_queue(QOS_CLASS_DEFAULT,0);
-  dispatch_async(queue,^{copy((id<MTLCommandBuffer>)self);});
+  dispatch_async(queue,^{NBCallbackScope callback(self->_runtimeFinished?self:nil,false);copy((id<MTLCommandBuffer>)self);});
  }
 }
 // A drawable (RenderBox's CAMetalLayer path) is presented once the GPU has written it: this runtime's scheduling comes before completion.
@@ -5631,17 +5683,20 @@ static char kUserDictionaryKey;
   CommitRecord &r=gCommitRing[self.commitIndex%32];
   if(r.index==self.commitIndex)r.scheduledUs=took;
  }
+ [self deliverScheduledHandlers];
+}
+- (void)deliverScheduledHandlers {
  NSArray *handlers=nil;
  bool leave=false;
  {
   std::lock_guard<std::mutex> lock(_callbackLock);
   if(!_schedulingDelivered){_schedulingDelivered=YES;leave=true;handlers=[_scheduledHandlers copy];[_scheduledHandlers removeAllObjects];}
  }
- // Run on the runtime's scheduled-handler thread, preserving its ordering and own-wait
- // deadlock checks. The queue's completionQueue routes completed handlers only.
+ // Inline submission may run under a lock held by the caller. Move user code off that thread.
  if(leave){
-  if(__builtin_expect(tInSingleConsumerCommit && handlers.count>0,0)) {
+  if(__builtin_expect(singleConsumerEnabled() && handlers.count>0,0)) {
    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE,0),^{
+    NBCallbackScope callback(self,true);
     for(MTLCommandBufferHandler block in handlers)block((id<MTLCommandBuffer>)self);
     dispatch_group_leave(self->_schedulingHandlers);
    });
@@ -5650,6 +5705,24 @@ static char kUserDictionaryKey;
    dispatch_group_leave(self->_schedulingHandlers);
   }
  }
+}
+// The GPU milestone is independent of user code. Complete on GCD after the scheduled handlers
+// have returned so neither the committing thread nor the runtime completion worker waits for them.
+- (void)runtimeDidFinish {
+ if(!_runtimeFinished){[self finish];return;}
+ if(self.failedLocally)[self releaseFailedRuntimeHandle];
+ dispatch_group_leave(_runtimeFinished);
+ [self deliverScheduledHandlers];  // A refused command may have no runtime scheduling event.
+ dispatch_group_notify(_schedulingHandlers,dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE,0),^{[self finish];});
+}
+- (void)releaseFailedRuntimeHandle {
+ NmbCommandBuffer *handle;
+ {
+  std::lock_guard<std::mutex> guard(gRuntimeHandleLock);
+  handle=_handle;_handle=nullptr;
+ }
+ // Discarding an uncommitted queue reservation may release its no-copy owners.
+ nmb_command_buffer_release(handle);
 }
 // After completion (or a refusal): invalidate the CPU's view of imported surfaces, then completed handlers, once.
 - (void)finish {
@@ -5690,11 +5763,7 @@ static char kUserDictionaryKey;
  // A local refusal never reaches the runtime's completion: its runtime command buffer, which holds every resource its encoders
  // recorded, goes now, as Metal releases a failed command buffer's resources once it completes with its error, however long the
  // caller keeps the command buffer object. Every later answer of it is the frontend's (failedLocally).
- if(self.failedLocally) {
-  std::lock_guard<std::mutex> guard(gRuntimeHandleLock);
-  NmbCommandBuffer *handle=_handle;_handle=nullptr;
-  nmb_command_buffer_release(handle);
- }
+ if(self.failedLocally && !_runtimeFinished)[self releaseFailedRuntimeHandle];
  NSArray *scheduledHandlers=nil;
  bool leaveScheduling=false;
  NSArray *completedHandlers;
@@ -5731,6 +5800,7 @@ static char kUserDictionaryKey;
  void (^run)(void)=^{
   frontStage(self->traceNumber,self.commitIndex,12);
   DetailCommandScope commandScope(self->traceNumber);
+  NBCallbackScope callback(self->_runtimeFinished?self:nil,false);
   for(MTLCommandBufferHandler block in completedHandlers){DetailSpan timing(3,(uintptr_t)(__bridge void *)block,blockInvoke(block),true);block((id<MTLCommandBuffer>)self);}
   frontStage(self->traceNumber,self.commitIndex,13);
   dispatch_group_leave(self->_handlers);
@@ -5744,6 +5814,7 @@ static char kUserDictionaryKey;
  MetalTimeScope mtlScope;
  if(self.committed){NBLOG(@"native-metal: commit twice");return;}
  if(_activeRenderEncoder){[(NBEncoder *)_activeRenderEncoder flushPodBatchReset:YES];_activeRenderEncoder=nil;}
+ if(_runtimeFinished){dispatch_group_enter(_runtimeFinished);dispatch_group_enter(_handlers);dispatch_group_enter(_schedulingHandlers);}
  self.committed=YES;
  self.committedUs=nowUs();
  commitCpu=threadCpuUs();commitTid=threadIdLow();
@@ -5754,8 +5825,7 @@ static char kUserDictionaryKey;
   CommitRecord &r=gCommitRing[index%32];
   r={};r.index=index;r.committedUs=self.committedUs;r.ageUs=self.committedUs-createdUs;r.work=encodedWork;
  }
- dispatch_group_enter(_handlers);
- dispatch_group_enter(_schedulingHandlers);
+ if(!_runtimeFinished){dispatch_group_enter(_handlers);dispatch_group_enter(_schedulingHandlers);}
  @synchronized(gInFlight){[gInFlight addObject:self];}
  frontStage(traceNumber,self.commitIndex,2);
  if(_cpuProf.active) {
@@ -5823,11 +5893,8 @@ static char kUserDictionaryKey;
   const bool capture=appIndex && range.first && appIndex>=range.first && appIndex<(uint64_t)range.first+range.second;
   if(capture && dumpAtPassEnd()){self.dumpAppIndex=appIndex;dumpReadback(self,appIndex);}
   frontStage(traceNumber,self.commitIndex,6);
-  const bool prevInline=tInSingleConsumerCommit;
-  if(singleConsumerEnabled())tInSingleConsumerCommit=true;
   const bool commitOk=nmb_command_buffer_on_completed(_handle,completed,context) &&
      nmb_command_buffer_on_scheduled(_handle,scheduled,context) && nmb_command_buffer_commit(_handle);
-  tInSingleConsumerCommit=prevInline;
   if(commitOk) {
    frontStage(traceNumber,self.commitIndex,7);
    self.submitted=YES;
@@ -5839,10 +5906,10 @@ static char kUserDictionaryKey;
  }
  self.failedLocally=YES;gCommitFailures++;
  self.submitted=YES;
- dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT,0),^{[self finish];});
+ dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT,0),^{[self runtimeDidFinish];});
 }
 - (void)fireEarly {
- if(!earlyEligible || encodedWork.passes==0 || !earlyOn())return;
+ if(_runtimeFinished || !earlyEligible || encodedWork.passes==0 || !earlyOn())return;
  NSArray *handlers;
  {std::lock_guard<std::mutex> lock(_callbackLock);handlers=[_completedHandlers copy];[_completedHandlers removeAllObjects];}
  if(!handlers.count)return;
@@ -5855,7 +5922,8 @@ static char kUserDictionaryKey;
  const uint64_t began=nowUs();
  // As Metal's waitUntilCompleted: until the command buffer completes, with an error when the GPU was restarted under it (the kernel's
  // hangcheck ends a hang and the client whose work hung sees its device lost), never after a fixed time.
- if(!self.failedLocally && nmb_command_buffer_wait(_handle,0)!=0) {
+ if(_runtimeFinished && callbackWouldBlock(_handlers)){NBLOG(@"native-metal: completion wait refused in command-buffer handler");return;}
+ if(!_runtimeFinished && !self.failedLocally && nmb_command_buffer_wait(_handle,0)!=0) {
   gWaitTimeouts++;
   NBLOG(@"native-metal: completion wait failed (status %llu)",(unsigned long long)nmb_command_buffer_status(_handle));
  }
@@ -5872,7 +5940,8 @@ static char kUserDictionaryKey;
  if(!self.committed)return;
  encodeDrain();
  const uint64_t began=nowUs();
- if(!self.failedLocally && !nmb_command_buffer_wait_scheduled(_handle)){
+ if(_runtimeFinished && callbackWouldBlock(_schedulingHandlers)){NBLOG(@"native-metal: scheduling wait refused in command-buffer handler");return;}
+ if(!_runtimeFinished && !self.failedLocally && !nmb_command_buffer_wait_scheduled(_handle)){
   NBLOG(@"native-metal: waitUntilScheduled refused: %@",lastError());return;
  }
  const uint32_t cpuStart=threadCpuUs();
@@ -5881,7 +5950,8 @@ static char kUserDictionaryKey;
   // Non-WS command buffer wrote an IOSurface (e.g. CAMetalLayer presentsWithTransaction=YES).
   // Wait for GPU completion directly via nmb_command_buffer_wait() so WindowServer (ring=0)
   // cannot sample an in-flight ring=1 IOSurface, without blocking on _handlers.
-  if(nmb_command_buffer_wait(_handle,0)!=0)
+  if(_runtimeFinished)dispatch_group_wait(_runtimeFinished,DISPATCH_TIME_FOREVER);
+  else if(nmb_command_buffer_wait(_handle,0)!=0)
    NBLOG(@"native-metal: waitUntilScheduled(surface) wait refused: %@",lastError());
  }
  {
@@ -5896,7 +5966,10 @@ extern "C" void NBWaitInFlight(uint64_t beforeUs) {
  if(!earlyOn())return;
  NSArray *pending;@synchronized(gInFlight){pending=gInFlight.allObjects;}
  for(NBCommandBuffer *commandBuffer in pending)
-  if(commandBuffer.committed && !commandBuffer.failedLocally && commandBuffer.committedUs<=beforeUs)nmb_command_buffer_wait(commandBuffer.handle,0);
+  if(commandBuffer.committed && !commandBuffer.failedLocally && commandBuffer.committedUs<=beforeUs) {
+   if(commandBuffer.runtimeFinished)dispatch_group_wait(commandBuffer.runtimeFinished,DISPATCH_TIME_FOREVER);
+   else nmb_command_buffer_wait(commandBuffer.handle,0);
+  }
 }
 static void scheduled(void *context) {[(__bridge NBCommandBuffer *)context didSchedule];}
 // The runtime's completion: the command buffer's own reference, taken at commit, is given back here.
@@ -5949,7 +6022,7 @@ static void completed(void *context) {
    }
   }
  }
- [commandBuffer finish];
+ [commandBuffer runtimeDidFinish];
 }
 
 @implementation NBQueue
@@ -7147,8 +7220,11 @@ static void reportUnreadableLibrary(NSString *path) {
   NSError *builtError=nil;
   state=[(id<MTLDevice>)self newComputePipelineStateWithDescriptor:snapshot options:MTLPipelineOptionNone reflection:nil error:&builtError];
   error=builtError;
- },^{
-  if(handlerCopy)handlerCopy(state,error);
+ },^(NSError *excError){
+  if(handlerCopy) {
+   if(excError)handlerCopy(nil,excError);
+   else handlerCopy(state,error);
+  }
  });
 }
 - (id<MTLComputePipelineState>)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)d error:(NSError **)error {
@@ -7173,8 +7249,11 @@ static void reportUnreadableLibrary(NSString *path) {
   state=[(id<MTLDevice>)self newComputePipelineStateWithDescriptor:snapshot options:options reflection:&builtReflection error:&builtError];
   reflection=builtReflection;
   error=builtError;
- },^{
-  if(handlerCopy)handlerCopy(state,reflection,error);
+ },^(NSError *excError){
+  if(handlerCopy) {
+   if(excError)handlerCopy(nil,nil,excError);
+   else handlerCopy(state,reflection,error);
+  }
  });
 }
 - (id<MTLRenderPipelineState>)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)d error:(NSError **)error {
@@ -7302,8 +7381,11 @@ static void reportUnreadableLibrary(NSString *path) {
   state=[(id<MTLDevice>)self newRenderPipelineStateWithTileDescriptor:snapshot options:options reflection:&builtReflection error:&builtError];
   reflection=builtReflection;
   error=builtError;
- },^{
-  if(handlerCopy)handlerCopy(state,reflection,error);
+ },^(NSError *excError){
+  if(handlerCopy) {
+   if(excError)handlerCopy(nil,nil,excError);
+   else handlerCopy(state,reflection,error);
+  }
  });
 }
 - (void)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)d completionHandler:(MTLNewRenderPipelineStateCompletionHandler)handler {
@@ -7320,8 +7402,11 @@ static void reportUnreadableLibrary(NSString *path) {
   NSError *builtError=nil;
   state=[(id<MTLDevice>)self newRenderPipelineStateWithDescriptor:snapshot error:&builtError];
   error=builtError;
- },^{
-  if(handlerCopy)handlerCopy(state,error);
+ },^(NSError *excError){
+  if(handlerCopy) {
+   if(excError)handlerCopy(nil,excError);
+   else handlerCopy(state,error);
+  }
  });
 }
 - (void)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)d options:(MTLPipelineOption)options
@@ -7343,8 +7428,11 @@ static void reportUnreadableLibrary(NSString *path) {
   state=[(id<MTLDevice>)self newRenderPipelineStateWithDescriptor:snapshot options:options reflection:&builtReflection error:&builtError];
   reflection=builtReflection;
   error=builtError;
- },^{
-  if(handlerCopy)handlerCopy(state,reflection,error);
+ },^(NSError *excError){
+  if(handlerCopy) {
+   if(excError)handlerCopy(nil,nil,excError);
+   else handlerCopy(state,reflection,error);
+  }
  });
 }
 - (void)newComputePipelineStateWithFunction:(id<MTLFunction>)function completionHandler:(MTLNewComputePipelineStateCompletionHandler)handler {
@@ -7361,8 +7449,11 @@ static void reportUnreadableLibrary(NSString *path) {
   NSError *builtError=nil;
   state=[(id<MTLDevice>)self newComputePipelineStateWithFunction:keptFunction error:&builtError];
   error=builtError;
- },^{
-  if(handlerCopy)handlerCopy(state,error);
+ },^(NSError *excError){
+  if(handlerCopy) {
+   if(excError)handlerCopy(nil,excError);
+   else handlerCopy(state,error);
+  }
  });
 }
 - (void)newComputePipelineStateWithFunction:(id<MTLFunction>)function options:(MTLPipelineOption)options
@@ -7384,8 +7475,11 @@ static void reportUnreadableLibrary(NSString *path) {
   state=[(id<MTLDevice>)self newComputePipelineStateWithFunction:keptFunction options:options reflection:&builtReflection error:&builtError];
   reflection=builtReflection;
   error=builtError;
- },^{
-  if(handlerCopy)handlerCopy(state,reflection,error);
+ },^(NSError *excError){
+  if(handlerCopy) {
+   if(excError)handlerCopy(nil,nil,excError);
+   else handlerCopy(state,reflection,error);
+  }
  });
 }
 // SPI: a precompiled pipeline library (RenderBox.framework/default.pipelinelib) holds Apple GPU binaries. None is opened; the caller logs the
@@ -7698,6 +7792,7 @@ extern "C" id native_bridge_metal_open(const char *loader,const char *cache,uint
   }
  }
 #endif
+ bumpImportAbaEpoch();
  gDevice=nativeIsRenderServer()?nmb_device_open_with_worker_start(loader,cache,renderWorkerStart):nmb_device_open(loader,cache);
  if(loader){gLoaderPath=loader;strlcpy(gPhase1LoaderPath,loader,sizeof gPhase1LoaderPath);}
  if(diagOn() && loader) {

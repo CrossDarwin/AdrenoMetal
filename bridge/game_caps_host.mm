@@ -285,7 +285,7 @@ int main(int argc, char **argv) {
                     MTLComputePipelineDescriptor *cpd = [MTLComputePipelineDescriptor new];
                     cpd.computeFunction = kern;
                     [device newComputePipelineStateWithDescriptor:cpd
-                                                          options:MTLPipelineOptionArgumentInfo
+                                                          options:MTLPipelineOptionBindingInfo
                                                 completionHandler:^(id<MTLComputePipelineState> state,
                                                                     MTLComputePipelineReflection *refl, NSError *err) {
                                                     (void)refl;
@@ -307,6 +307,26 @@ int main(int argc, char **argv) {
                   "async compute burst timed out");
             CHECK(completed.load() == burst && offThread.load() == burst,
                   "async compute burst: completed=%d offThread=%d", completed.load(), offThread.load());
+        }
+
+        // Regression (#971): ObjC exception inside async PSO build must deliver (nil, error) exactly once and release semaphore slot.
+        {
+            dispatch_semaphore_t done = dispatch_semaphore_create(0);
+            __block int calls = 0;
+            __block id<MTLComputePipelineState> built = (id<MTLComputePipelineState>)(id)[NSNull null];
+            __block NSError *asyncErr = nil;
+            id bogusFunc = [NSObject new];
+            [device newComputePipelineStateWithFunction:(id<MTLFunction>)bogusFunc
+                                      completionHandler:^(id<MTLComputePipelineState> state, NSError *err) {
+                                          calls++;
+                                          built = state;
+                                          asyncErr = err;
+                                          dispatch_semaphore_signal(done);
+                                      }];
+            CHECK(dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 30 * NSEC_PER_SEC)) == 0,
+                  "async exception compute PSO timed out");
+            CHECK(calls == 1 && built == nil && asyncErr != nil,
+                  "async exception compute PSO unexpected: calls=%d built=%p err=%p", calls, (__bridge void *)built, (__bridge void *)asyncErr);
         }
 
         unsetenv("METAL2VULKAN_ASYNC_PSO");

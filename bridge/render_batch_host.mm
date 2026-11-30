@@ -28,7 +28,7 @@ struct NmbQueue { int dummy; };
 struct NmbEncoder { NmbCommandBuffer *cb = nullptr; bool is_blit = false; };
 struct NmbEvent { std::atomic<uint64_t> val{0}; };
 struct NmbCommandBuffer {
-    uint64_t status = MTLCommandBufferStatusNotEnqueued;
+    std::atomic<uint64_t> status{MTLCommandBufferStatusNotEnqueued};
     bool native_pres = false;
     void (*on_sched)(void *) = nullptr; void *on_sched_ctx = nullptr;
     void (*on_comp)(void *) = nullptr; void *on_comp_ctx = nullptr;
@@ -227,7 +227,7 @@ bool nmb_command_buffer_commit(NmbCommandBuffer *cb) {
     }
     return true;
 }
-uint64_t nmb_command_buffer_status(const NmbCommandBuffer *cb) { return cb ? cb->status : MTLCommandBufferStatusError; }
+uint64_t nmb_command_buffer_status(const NmbCommandBuffer *cb) { return cb ? cb->status.load() : MTLCommandBufferStatusError; }
 size_t nmb_command_buffer_error(const NmbCommandBuffer *, char *out, size_t size) { if (out && size) strlcpy(out, gLastErr, size); return strlen(gLastErr); }
 uint64_t nmb_command_buffer_metal_error_code(const NmbCommandBuffer *) { return 0; }
 double nmb_command_buffer_gpu_time(const NmbCommandBuffer *, bool) { return 0.0; }
@@ -435,6 +435,7 @@ bool nmb_blit_generate_mipmaps(NmbEncoder *, NmbTexture *) { return true; }
 
 @interface NSObject (NBWave1PrivateQueries)
 - (BOOL)supportsTexture2DMultisampleArray;
+- (void)setProtectionOptions:(uint64_t)options;
 @end
 
 #define CHECK(cond, msg) do { if (!(cond)) { std::fprintf(stderr, "FAIL [%s:%d]: %s\n", __FILE__, __LINE__, msg); return 1; } } while (0)
@@ -625,6 +626,53 @@ int main() {
             [cb waitUntilCompleted];
         }
 
+        // Both GPU completions may arrive while the scheduled callbacks are held. Waiting
+        // inside either callback must not depend on that callback returning.
+        {
+            auto release=dispatch_semaphore_create(0), entered=dispatch_semaphore_create(0);
+            auto done=dispatch_semaphore_create(0);
+            id<MTLCommandBuffer> first=[q commandBuffer], second=[q commandBuffer];
+            for(id<MTLCommandBuffer> cb in @[first,second]) {
+                id<MTLCommandBuffer> peer=cb==first?second:first;
+                __block bool scheduled=false;
+                [cb addScheduledHandler:^(id<MTLCommandBuffer> current) {
+                    dispatch_semaphore_signal(entered);
+                    assert(!dispatch_semaphore_wait(release,dispatch_time(DISPATCH_TIME_NOW,3*NSEC_PER_SEC)));
+                    assert(current.status==MTLCommandBufferStatusScheduled);
+                    [peer waitUntilScheduled];[peer waitUntilCompleted];
+                    [current waitUntilScheduled];[current waitUntilCompleted];
+                    scheduled=true;
+                }];
+                [cb addCompletedHandler:^(id<MTLCommandBuffer> current) {
+                    assert(scheduled);
+                    [current waitUntilCompleted];
+                    dispatch_semaphore_signal(done);
+                }];
+            }
+            [first commit];[second commit];
+            for(int i=0;i<2;++i)assert(!dispatch_semaphore_wait(entered,dispatch_time(DISPATCH_TIME_NOW,3*NSEC_PER_SEC)));
+            for(int i=0;i<2;++i)dispatch_semaphore_signal(release);
+            for(int i=0;i<2;++i)assert(!dispatch_semaphore_wait(done,dispatch_time(DISPATCH_TIME_NOW,3*NSEC_PER_SEC)));
+            [first waitUntilCompleted];[second waitUntilCompleted];
+        }
+        {
+            id<MTLCommandBuffer> cb=[q commandBuffer];
+            [cb setLabel:@"local refusal"];
+            auto blit=[cb blitCommandEncoder];
+            [blit endEncoding];
+            [(id)cb setProtectionOptions:1];
+            __block bool scheduled=false;
+            [cb addScheduledHandler:^(id<MTLCommandBuffer> current) {
+                [current waitUntilScheduled];[current waitUntilCompleted];
+                assert(current.status==MTLCommandBufferStatusError && current.error);
+                scheduled=true;
+            }];
+            [cb addCompletedHandler:^(id<MTLCommandBuffer> current) {
+                assert(scheduled && current.error);
+            }];
+            [cb commit];[cb waitUntilCompleted];
+            assert(scheduled);
+        }
         CFRelease(surf);
         std::printf("PASS: render_batch_host (N1 POD batching, dedup, setBytes, flush, single-consumer)\n");
     }
