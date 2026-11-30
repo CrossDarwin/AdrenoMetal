@@ -1,0 +1,224 @@
+diff --git a/crates/metal2vulkan-runtime/src/command.rs b/crates/metal2vulkan-runtime/src/command.rs
+index 2e438df2d..17e48540c 100644
+--- a/crates/metal2vulkan-runtime/src/command.rs
++++ b/crates/metal2vulkan-runtime/src/command.rs
+@@ -816,7 +816,9 @@ impl CommandBuffer {
+             // One ended while enqueued retires behind its queue's work held or in flight.
+             work.commit(&self.inner, pending, ended);
+             drop(work);
+-            core.work.wake();
++            if !crate::submit::try_pass_inline(&core) {
++                core.work.wake();
++            }
+         }
+         drop(core);
+         drop(last);
+diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
+index 28fbef169..53697ee97 100644
+--- a/crates/metal2vulkan-runtime/src/device.rs
++++ b/crates/metal2vulkan-runtime/src/device.rs
+@@ -225,6 +225,31 @@ pub(crate) fn on_completion_thread(core: &Arc<Core>) -> bool {
+ 
+ /// Whether this thread is one of `core`'s threads that run the consumer's code: the submit thread
+ /// (its scheduled handlers) or the completion thread (its completed handlers and listeners).
++/// Whether this thread currently serves any runtime worker role.
++pub(crate) fn in_runtime_thread() -> bool {
++    SERVES.get().1 != Role::None
++}
++
++/// Temporarily marks the current non-runtime thread as `Role::Submit` for `core` during
++/// `METAL2VULKAN_SINGLE_CONSUMER=1` inline submission, restoring the previous TLS value on drop.
++pub(crate) struct SubmitRoleGuard {
++    prev: (usize, Role),
++}
++
++impl SubmitRoleGuard {
++    pub(crate) fn enter(core: &Arc<Core>) -> Self {
++        let prev = SERVES.get();
++        SERVES.set((Arc::as_ptr(core) as usize, Role::Submit));
++        Self { prev }
++    }
++}
++
++impl Drop for SubmitRoleGuard {
++    fn drop(&mut self) {
++        SERVES.set(self.prev);
++    }
++}
++
+ pub(crate) fn on_handler_thread(core: &Arc<Core>) -> bool {
+     matches!(role(core), Role::Submit | Role::Complete)
+ }
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index 475cb17f5..7a8bd1e44 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -1911,7 +1911,12 @@ impl RenderCommandEncoder {
+                     offset,
+                 }
+             }
+-            None => Bound::Empty,
++            None => {
++                if fe_dedup_enabled() && matches!(self.tables[table].buffers[slot], Bound::Empty) {
++                    return Ok(());
++                }
++                Bound::Empty
++            }
+         };
+         self.tables[table].buffers[slot] = bound;
+         self.changed();
+@@ -1936,6 +1941,9 @@ impl RenderCommandEncoder {
+     fn set_buffer_offset(&mut self, table: usize, offset: u64, index: u32) -> Result<(), Error> {
+         match &mut self.tables[table].buffers[slot(index)?] {
+             Bound::Buffer { offset: bound, .. } => {
++                if fe_dedup_enabled() && *bound == offset {
++                    return Ok(());
++                }
+                 *bound = offset;
+                 self.changed();
+                 Ok(())
+@@ -2303,13 +2311,26 @@ impl RenderCommandEncoder {
+ 
+     /// `setStencilFrontReferenceValue:backReferenceValue:`, each saturated to 255.
+     pub fn set_stencil_front_back_reference_value(&mut self, front: u32, back: u32) {
+-        self.stencil_reference = [front.min(255), back.min(255)];
++        let next = [front.min(255), back.min(255)];
++        if fe_dedup_enabled() && self.stencil_reference == next {
++            return;
++        }
++        self.stencil_reference = next;
+         self.dirty |= REFERENCE;
+     }
+ 
+     /// `setBlendColorRed:green:blue:alpha:`. Metal's default is zero.
+     pub fn set_blend_color(&mut self, red: f32, green: f32, blue: f32, alpha: f32) {
+-        self.blend_color = [red, green, blue, alpha];
++        let next = [red, green, blue, alpha];
++        if fe_dedup_enabled()
++            && self.blend_color[0].to_bits() == next[0].to_bits()
++            && self.blend_color[1].to_bits() == next[1].to_bits()
++            && self.blend_color[2].to_bits() == next[2].to_bits()
++            && self.blend_color[3].to_bits() == next[3].to_bits()
++        {
++            return;
++        }
++        self.blend_color = next;
+         self.dirty |= BLEND;
+     }
+ 
+diff --git a/crates/metal2vulkan-runtime/src/submit.rs b/crates/metal2vulkan-runtime/src/submit.rs
+index 91f9a3a59..3d8845402 100644
+--- a/crates/metal2vulkan-runtime/src/submit.rs
++++ b/crates/metal2vulkan-runtime/src/submit.rs
+@@ -191,6 +191,9 @@ pub(crate) struct Work {
+     /// M6.2: Serializes lazy first-upload `make_staging_region` so concurrent callers allocate at
+     /// most one `16 MiB` region. Strict lock order: `region_init` -> `state` (never reverse).
+     region_init: Mutex<()>,
++    /// N1: Serializes `pass()` between `m2v-submit` and `METAL2VULKAN_SINGLE_CONSUMER=1`
++    /// inline commits. Strict lock order: `pass_lock` -> `state` (never reverse).
++    pass_lock: Mutex<()>,
+     changed: Condvar,
+     /// A span of the staging region another call held was released, or the device closed or was
+     /// lost: a staging call asleep for it looks again ([`Work::stage`]). Signalled only while one
+@@ -649,6 +652,7 @@ impl Work {
+                 #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+                 lost_at: 0,
+             }),
++            pass_lock: Mutex::new(()),
+             changed: Condvar::new(),
+             spans: Condvar::new(),
+             keeping: AtomicBool::new(false),
+@@ -2355,10 +2359,49 @@ fn end(
+ }
+ 
+ /// The submit thread, until it is stopped.
++/// N1 single-consumer inline submission switch: enabled ONLY when `METAL2VULKAN_SINGLE_CONSUMER=1`.
++pub(crate) fn single_consumer_allowed_value(val: Option<&std::ffi::OsStr>) -> bool {
++    val == Some(std::ffi::OsStr::new("1"))
++}
++
++pub(crate) fn single_consumer_enabled() -> bool {
++    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ENABLED.get_or_init(|| {
++        single_consumer_allowed_value(std::env::var_os("METAL2VULKAN_SINGLE_CONSUMER").as_deref())
++    })
++}
++
++/// N1: Runs `pass()` inline on the committing caller thread when `METAL2VULKAN_SINGLE_CONSUMER=1`,
++/// the caller is not already on a runtime thread, and `pass_lock` is uncontended.
++/// Returns `true` if no wake of `m2v-submit` is needed; `false` when caller should still `wake()`.
++pub(crate) fn try_pass_inline(core: &Arc<Core>) -> bool {
++    if !single_consumer_enabled() || crate::device::in_runtime_thread() {
++        return false;
++    }
++    let Ok(_pass_guard) = core.work.pass_lock.try_lock() else {
++        return false;
++    };
++    let mut state = core.work.lock();
++    if state.lost() || state.stop || !state.dirty {
++        return !(state.lost() || state.stop || state.dirty);
++    }
++    state.dirty = false;
++    let _role_guard = crate::device::SubmitRoleGuard::enter(core);
++    state = pass(core, state);
++    let need_wake = state.dirty || state.lost() || state.stop;
++    drop(state);
++    !need_wake
++}
++
+ pub(crate) fn run(core: Arc<Core>) {
+     let work = &core.work;
+-    let mut state = work.lock();
+     loop {
++        let pass_guard = work
++            .pass_lock
++            .lock()
++            .unwrap_or_else(PoisonError::into_inner);
++        let mut state = work.lock();
++        state.dirty = false;
+         if state.lost() {
+             let submitted = state.progress;
+             let error = |pending: Option<&Pending>| CommandBufferError::DeviceLost {
+@@ -2405,13 +2448,18 @@ pub(crate) fn run(core: Arc<Core>) {
+             core.done.stop(&core);
+             return;
+         }
+-        while !state.dirty {
+-            state = work
+-                .changed
+-                .wait(state)
+-                .unwrap_or_else(PoisonError::into_inner);
++        let need_wait = !state.dirty && !state.lost() && !state.stop;
++        drop(state);
++        drop(pass_guard);
++        if need_wait {
++            let mut wait_state = work.lock();
++            while !wait_state.dirty && !wait_state.lost() && !wait_state.stop {
++                wait_state = work
++                    .changed
++                    .wait(wait_state)
++                    .unwrap_or_else(PoisonError::into_inner);
++            }
+         }
+-        state.dirty = false;
+     }
+ }
+ 
+@@ -2978,3 +3026,17 @@ impl Upload {
+         read
+     }
+ }
++
++#[cfg(test)]
++mod n1_single_consumer_tests {
++    use super::*;
++    use std::ffi::OsStr;
++
++    #[test]
++    fn single_consumer_switch_defaults_off() {
++        assert!(!single_consumer_allowed_value(None));
++        assert!(!single_consumer_allowed_value(Some(OsStr::new("0"))));
++        assert!(!single_consumer_allowed_value(Some(OsStr::new(""))));
++        assert!(single_consumer_allowed_value(Some(OsStr::new("1"))));
++    }
++}

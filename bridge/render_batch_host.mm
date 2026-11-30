@@ -70,6 +70,10 @@ static std::atomic<uint32_t> gLegacySetCalls{0};
 static std::atomic<uint32_t> gFailNextBatch{0};
 static std::atomic<bool> gTriggerInlineSchedule{false};
 extern "C" {
+NmbArgumentEncoder *nmb_device_new_argument_encoder(const NmbDevice *, const struct NmbArgumentDescriptor *, size_t) { return nullptr; }
+
+bool nmb_device_copy_split(const NmbDevice *, uint64_t[4]) { return false; }
+
 NmbDevice *nmb_device_open_with_worker_start(const char *loader, const char *cache, void (*)(void)) { return nmb_device_open(loader, cache); }
 NmbArgumentEncoder *nmb_function_new_argument_encoder(const NmbFunction *, uint64_t) { return nullptr; }
 void nmb_argument_encoder_release(NmbArgumentEncoder *) {}

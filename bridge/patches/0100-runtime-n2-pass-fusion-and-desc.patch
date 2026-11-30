@@ -1,0 +1,464 @@
+diff --git a/crates/metal2vulkan-runtime/src/command.rs b/crates/metal2vulkan-runtime/src/command.rs
+index 17e48540c..2e17082b2 100644
+--- a/crates/metal2vulkan-runtime/src/command.rs
++++ b/crates/metal2vulkan-runtime/src/command.rs
+@@ -277,6 +277,42 @@ impl Pushed {
+         self.bytes[..push.len()].copy_from_slice(push);
+         true
+     }
++
++    /// N2 (`METAL2VULKAN_DESC_OPT=1`): Returns the minimal 4-byte-aligned dirty `(offset, end)`
++    /// range within `push` that differs from previously pushed bytes, updating `self.bytes`.
++    pub(crate) fn dirty_range(&mut self, push: &[u8]) -> Option<(u32, usize)> {
++        if push.is_empty() {
++            return None;
++        }
++        if self.bytes.len() < push.len() {
++            self.bytes.resize(push.len(), 0);
++            self.bytes[..push.len()].copy_from_slice(push);
++            return Some((0, push.len()));
++        }
++        let len = push.len();
++        let aligned = len & !3usize;
++        let mut first: Option<usize> = None;
++        let mut last: usize = 0;
++        let mut i = 0;
++        while i < aligned {
++            if self.bytes[i..i + 4] != push[i..i + 4] {
++                if first.is_none() {
++                    first = Some(i);
++                }
++                last = i + 4;
++            }
++            i += 4;
++        }
++        if aligned < len && self.bytes[aligned..len] != push[aligned..len] {
++            if first.is_none() {
++                first = Some(aligned);
++            }
++            last = len;
++        }
++        let start = first?;
++        self.bytes[start..last].copy_from_slice(&push[start..last]);
++        Some((start as u32, last))
++    }
+ }
+ 
+ /// What the GPU uses: the recorder, the segments, and the blocks kept until retirement.
+@@ -1510,6 +1546,16 @@ impl Building {
+         needed
+     }
+ 
++    /// N2: Returns minimal 4-byte-aligned dirty `(offset, end)` push-constant slice when needed.
++    pub(crate) fn push_dirty_range(&mut self, push: &[u8]) -> Option<(u32, usize)> {
++        let range = self.pushed.dirty_range(push);
++        self.tally.count(match range.is_some() {
++            true => Metric::Pushes,
++            false => Metric::PushesHeld,
++        });
++        range
++    }
++
+     /// Counts one more of `metric`, added to the device's counters once the encoder ends.
+     pub(crate) fn count(&mut self, metric: Metric) {
+         self.tally.count(metric);
+diff --git a/crates/metal2vulkan-runtime/src/pass.rs b/crates/metal2vulkan-runtime/src/pass.rs
+index 4697b04f4..5951d6b2d 100644
+--- a/crates/metal2vulkan-runtime/src/pass.rs
++++ b/crates/metal2vulkan-runtime/src/pass.rs
+@@ -524,7 +524,7 @@ pub(crate) struct Target {
+     store: vk::AttachmentStoreOp,
+     pub(crate) metal_load: LoadAction,
+     pub(crate) metal_store: StoreAction,
+-    clear: vk::ClearValue,
++    pub(crate) clear: vk::ClearValue,
+     /// Where its store action resolves, its resolve, boxed: a pass that resolves nothing moves
+     /// no resolve's room.
+     pub(crate) resolve: Option<Box<Resolve>>,
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index 7a8bd1e44..1467334a0 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -134,6 +134,33 @@ fn pass_fusion_enabled() -> bool {
+     })
+ }
+ 
++/// N2 Pass Fusion v2 switch: enabled ONLY when `METAL2VULKAN_PASS_FUSION_V2=1` (default off).
++/// Extends OPT-PF Part A to fuse matching-attachment passes with `DontCare` stores/loads and
++/// single-layer `Clear` loads (emitted via in-pass `vkCmdClearAttachments`).
++fn pass_fusion_v2_allowed_value(val: Option<&std::ffi::OsStr>) -> bool {
++    val == Some(std::ffi::OsStr::new("1"))
++}
++
++fn pass_fusion_v2_enabled() -> bool {
++    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ENABLED.get_or_init(|| {
++        pass_fusion_v2_allowed_value(std::env::var_os("METAL2VULKAN_PASS_FUSION_V2").as_deref())
++    })
++}
++
++/// N2 Vulkan binding/push-constant opt switch: enabled ONLY when `METAL2VULKAN_DESC_OPT=1` (default off).
++/// Enables minimal dirty-span `vkCmdPushConstants` and contiguous vertex-buffer bind coalescing.
++fn desc_opt_allowed_value(val: Option<&std::ffi::OsStr>) -> bool {
++    val == Some(std::ffi::OsStr::new("1"))
++}
++
++fn desc_opt_enabled() -> bool {
++    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ENABLED.get_or_init(|| {
++        desc_opt_allowed_value(std::env::var_os("METAL2VULKAN_DESC_OPT").as_deref())
++    })
++}
++
+ /// Exact attachment identity & action metadata used by OPT-PF Part A (`can_defer_pass_spec` /
+ /// `can_fuse_pass_specs`). Shared directly between production runtime and unit tests.
+ #[derive(Clone, Copy, PartialEq, Eq)]
+@@ -244,6 +271,30 @@ pub(crate) fn can_defer_pass_spec(
+     enabled: bool,
+     cond: &PfEndConditions,
+     spec: &PfPassSpec,
++) -> bool {
++    if !enabled
++        || cond.resolving
++        || spec.resolving
++        || cond.has_visibility
++        || cond.wrote
++        || cond.owed
++        || cond.moved
++        || cond.shadowed
++        || cond.declared_held
++        || cond.body_unsafe
++        || cond.has_aliased_target
++    {
++        return false;
++    }
++    let v2 = pass_fusion_v2_enabled();
++    can_defer_pass_spec_with_mode(enabled, v2, cond, spec)
++}
++
++pub(crate) fn can_defer_pass_spec_with_mode(
++    enabled: bool,
++    v2: bool,
++    cond: &PfEndConditions,
++    spec: &PfPassSpec,
+ ) -> bool {
+     if !enabled
+         || cond.resolving
+@@ -262,7 +313,8 @@ pub(crate) fn can_defer_pass_spec(
+     let mut any_active = false;
+     for att in spec.slots.iter().flatten() {
+         any_active = true;
+-        if att.store != StoreAction::Store
++        let store_ok = att.store == StoreAction::Store || (v2 && att.store == StoreAction::DontCare);
++        if !store_ok
+             || att.has_resolve
+             || att.memoryless
+             || att.over_copied
+@@ -281,6 +333,33 @@ pub(crate) fn can_fuse_pass_specs(
+     prev: &PfPassSpec,
+     next: &PfPassSpec,
+     cond: &PfBeginConditions,
++) -> bool {
++    if !enabled
++        || cond.has_visibility
++        || cond.opens_command_buffer
++        || cond.has_aliased_target
++        || cond.has_over_conflict
++        || prev.resolving
++        || next.resolving
++    {
++        return false;
++    }
++    if prev.area != next.area
++        || prev.reach != next.reach
++        || prev.layers != next.layers
++        || prev.samples != next.samples
++    {
++        return false;
++    }
++    can_fuse_pass_specs_with_mode(enabled, pass_fusion_v2_enabled(), prev, next, cond)
++}
++
++pub(crate) fn can_fuse_pass_specs_with_mode(
++    enabled: bool,
++    v2: bool,
++    prev: &PfPassSpec,
++    next: &PfPassSpec,
++    cond: &PfBeginConditions,
+ ) -> bool {
+     if !enabled
+         || cond.has_visibility
+@@ -319,7 +398,19 @@ pub(crate) fn can_fuse_pass_specs(
+                 {
+                     return false;
+                 }
+-                if a.store != StoreAction::Store || b.load != LoadAction::Load {
++                let op_ok = if !v2 {
++                    a.store == StoreAction::Store && b.load == LoadAction::Load
++                } else {
++                    match (a.store, b.load) {
++                        (StoreAction::Store, LoadAction::Load | LoadAction::DontCare) => true,
++                        (StoreAction::DontCare, LoadAction::DontCare) => true,
++                        (StoreAction::Store | StoreAction::DontCare, LoadAction::Clear) => {
++                            prev.layers == 1
++                        }
++                        _ => false,
++                    }
++                };
++                if !op_ok {
+                     return false;
+                 }
+                 if a.has_resolve
+@@ -1688,6 +1779,65 @@ fn begin_inner(
+                 saved_barriers,
+             );
+             let command = deferred.command;
++            if pass_fusion_v2_enabled() {
++                let mut clears = [vk::ClearAttachment::default(); 10];
++                let mut clear_count = 0usize;
++                for (i, slot) in pass.colors.iter().enumerate() {
++                    if let Some(t) = slot.as_ref() {
++                        if t.metal_load == LoadAction::Clear {
++                            clears[clear_count] = vk::ClearAttachment::default()
++                                .aspect_mask(vk::ImageAspectFlags::COLOR)
++                                .color_attachment(i as u32)
++                                .clear_value(t.clear);
++                            clear_count += 1;
++                        }
++                    }
++                }
++                let clear_depth = pass
++                    .depth
++                    .as_ref()
++                    .filter(|t| t.metal_load == LoadAction::Clear);
++                let clear_stencil = pass
++                    .stencil
++                    .as_ref()
++                    .filter(|t| t.metal_load == LoadAction::Clear);
++                if clear_depth.is_some() || clear_stencil.is_some() {
++                    let mut mask = vk::ImageAspectFlags::empty();
++                    let mut val = vk::ClearDepthStencilValue::default();
++                    if let Some(d) = clear_depth {
++                        mask |= vk::ImageAspectFlags::DEPTH;
++                        // SAFETY: depth target initializes the depth_stencil union member.
++                        val.depth = unsafe { d.clear.depth_stencil.depth };
++                    }
++                    if let Some(s) = clear_stencil {
++                        mask |= vk::ImageAspectFlags::STENCIL;
++                        // SAFETY: stencil target initializes the depth_stencil union member.
++                        val.stencil = unsafe { s.clear.depth_stencil.stencil };
++                    }
++                    clears[clear_count] = vk::ClearAttachment::default()
++                        .aspect_mask(mask)
++                        .clear_value(vk::ClearValue { depth_stencil: val });
++                    clear_count += 1;
++                }
++                if clear_count > 0 {
++                    let rect = vk::ClearRect::default()
++                        .rect(vk::Rect2D {
++                            offset: vk::Offset2D { x: 0, y: 0 },
++                            extent: vk::Extent2D {
++                                width: pass.reach[0],
++                                height: pass.reach[1],
++                            },
++                        })
++                        .base_array_layer(0)
++                        .layer_count(1);
++                    // SAFETY: `command` is inside the fused open dynamic rendering scope with
++                    // matching attachments and `pass.reach` within the active renderArea.
++                    unsafe {
++                        core.device
++                            .cmd_clear_attachments(command, &clears[..clear_count], &[rect]);
++                    }
++                }
++            }
+             return Ok(BeganRender {
+                 pass,
+                 command,
+@@ -3839,7 +3989,15 @@ impl RenderCommandEncoder {
+             // An execution's push bytes are its own: the next draw fills its own again.
+             self.push_filled = !commands;
+         }
+-        let push = !self.push.is_empty() && building.push_needed(&self.push);
++        let push_range: Option<(u32, usize)> = if self.push.is_empty() {
++            None
++        } else if desc_opt_enabled() {
++            building.push_dirty_range(&self.push)
++        } else if building.push_needed(&self.push) {
++            Some((0, self.push.len()))
++        } else {
++            None
++        };
+         let emit_feedback = self
+             .core
+             .feedback_loop_dynamic
+@@ -3900,14 +4058,60 @@ impl RenderCommandEncoder {
+         // layout and the preprocess region, which holds the shape's bytes at their alignment,
+         // until it retires (below).
+         unsafe {
+-            for &(binding, buffer, offset) in &self.facts.vertex {
+-                if building.vertex_needed(binding, buffer, offset) {
+-                    device.cmd_bind_vertex_buffers(command, binding, &[buffer], &[offset]);
++            if desc_opt_enabled() && self.facts.vertex.len() > 1 {
++                let mut run_first: Option<u32> = None;
++                let mut run_bufs = [vk::Buffer::null(); 31];
++                let mut run_offs = [0u64; 31];
++                let mut run_len = 0usize;
++                for &(binding, buffer, offset) in &self.facts.vertex {
++                    if !building.vertex_needed(binding, buffer, offset) {
++                        continue;
++                    }
++                    let contiguous = run_first.is_some_and(|f| {
++                        f.checked_add(run_len as u32) == Some(binding) && run_len < 31
++                    });
++                    if !contiguous && run_len > 0 {
++                        device.cmd_bind_vertex_buffers(
++                            command,
++                            run_first.unwrap(),
++                            &run_bufs[..run_len],
++                            &run_offs[..run_len],
++                        );
++                        set_calls += 1;
++                        run_len = 0;
++                    }
++                    if run_len == 0 {
++                        run_first = Some(binding);
++                    }
++                    run_bufs[run_len] = buffer;
++                    run_offs[run_len] = offset;
++                    run_len += 1;
++                }
++                if run_len > 0 {
++                    device.cmd_bind_vertex_buffers(
++                        command,
++                        run_first.unwrap(),
++                        &run_bufs[..run_len],
++                        &run_offs[..run_len],
++                    );
+                     set_calls += 1;
+                 }
++            } else {
++                for &(binding, buffer, offset) in &self.facts.vertex {
++                    if building.vertex_needed(binding, buffer, offset) {
++                        device.cmd_bind_vertex_buffers(command, binding, &[buffer], &[offset]);
++                        set_calls += 1;
++                    }
++                }
+             }
+-            if push {
+-                device.cmd_push_constants(command, core.layout, PUSH_STAGES, 0, &self.push);
++            if let Some((off, end)) = push_range {
++                device.cmd_push_constants(
++                    command,
++                    core.layout,
++                    PUSH_STAGES,
++                    off,
++                    &self.push[off as usize..end],
++                );
+                 set_calls += 1;
+             }
+         }
+@@ -6449,3 +6653,103 @@ mod m47_opt_tests {
+         assert_eq!(m.entries[1].access, crate::obs3::ACCESS_READ | crate::obs3::ACCESS_WRITE);
+     }
+ }
++
++#[cfg(test)]
++mod n2_fusion_and_desc_tests {
++    use super::*;
++    use std::ffi::OsStr;
++
++    fn sample_att(load: LoadAction, store: StoreAction) -> PfAttachmentSpec {
++        use ash::vk::Handle as _;
++        PfAttachmentSpec {
++            texture_id: 42,
++            image: vk::Image::from_raw(100),
++            view: vk::ImageView::from_raw(200),
++            level: 0,
++            layer: 0,
++            layers: 1,
++            format: vk::Format::B8G8R8A8_UNORM,
++            samples: vk::SampleCountFlags::TYPE_1,
++            linear: true,
++            home: vk::ImageLayout::GENERAL,
++            layout: vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
++            load,
++            store,
++            has_resolve: false,
++            memoryless: false,
++            over_copied: false,
++            managed_over: false,
++        }
++    }
++
++    fn sample_spec(att: PfAttachmentSpec, layers: u32) -> PfPassSpec {
++        let mut slots = [None; 10];
++        slots[0] = Some(att);
++        PfPassSpec {
++            area: [3048, 2032],
++            reach: [3048, 2032],
++            layers,
++            samples: vk::SampleCountFlags::TYPE_1,
++            resolving: false,
++            slots,
++        }
++    }
++
++    #[test]
++    fn n2_switches_default_off() {
++        assert!(!pass_fusion_v2_allowed_value(None));
++        assert!(!pass_fusion_v2_allowed_value(Some(OsStr::new("0"))));
++        assert!(pass_fusion_v2_allowed_value(Some(OsStr::new("1"))));
++        assert!(!desc_opt_allowed_value(None));
++        assert!(!desc_opt_allowed_value(Some(OsStr::new("0"))));
++        assert!(desc_opt_allowed_value(Some(OsStr::new("1"))));
++    }
++
++    #[test]
++    fn pass_fusion_v2_allows_dontcare_and_single_layer_clear_only_when_enabled() {
++        let cond = PfBeginConditions {
++            has_visibility: false,
++            opens_command_buffer: false,
++            has_aliased_target: false,
++            has_over_conflict: false,
++        };
++        let p_store = sample_spec(sample_att(LoadAction::Clear, StoreAction::Store), 1);
++        let p_dc = sample_spec(sample_att(LoadAction::Clear, StoreAction::DontCare), 1);
++        let n_dc = sample_spec(sample_att(LoadAction::DontCare, StoreAction::Store), 1);
++        let n_clear = sample_spec(sample_att(LoadAction::Clear, StoreAction::Store), 1);
++        let n_load = sample_spec(sample_att(LoadAction::Load, StoreAction::Store), 1);
++
++        // v1 rejects DontCare and Clear
++        assert!(!can_fuse_pass_specs_with_mode(true, false, &p_store, &n_dc, &cond));
++        assert!(!can_fuse_pass_specs_with_mode(true, false, &p_store, &n_clear, &cond));
++
++        // v2 accepts Store->DontCare, Store->Clear (layers=1), DontCare->DontCare, DontCare->Clear
++        assert!(can_fuse_pass_specs_with_mode(true, true, &p_store, &n_dc, &cond));
++        assert!(can_fuse_pass_specs_with_mode(true, true, &p_store, &n_clear, &cond));
++        assert!(can_fuse_pass_specs_with_mode(true, true, &p_dc, &n_dc, &cond));
++        assert!(can_fuse_pass_specs_with_mode(true, true, &p_dc, &n_clear, &cond));
++        // v2 strictly rejects DontCare->Load and multi-layer Clear
++        assert!(!can_fuse_pass_specs_with_mode(true, true, &p_dc, &n_load, &cond));
++        let p_multi = sample_spec(sample_att(LoadAction::Clear, StoreAction::Store), 2);
++        let n_multi = sample_spec(sample_att(LoadAction::Clear, StoreAction::Store), 2);
++        assert!(!can_fuse_pass_specs_with_mode(true, true, &p_multi, &n_multi, &cond));
++    }
++
++    #[test]
++    fn pushed_dirty_range_computes_minimal_4byte_span() {
++        let mut p = crate::command::Pushed::default();
++        let a = [1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
++        assert_eq!(p.dirty_range(&a), Some((0, 16)));
++        assert_eq!(p.dirty_range(&a), None);
++
++        let mut b = a;
++        b[4] = 99;
++        assert_eq!(p.dirty_range(&b), Some((4, 8)));
++        assert_eq!(p.dirty_range(&b), None);
++
++        let mut c = b;
++        c[4] = 100;
++        c[15] = 200;
++        assert_eq!(p.dirty_range(&c), Some((4, 16)));
++    }
++}

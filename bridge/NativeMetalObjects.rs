@@ -4601,6 +4601,18 @@ pub extern "C" fn nmb_device_runtime_metrics(device: *const NmbDevice, out: *mut
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn nmb_device_copy_split(device: *const NmbDevice, out: *mut u64) -> bool {
+    guard(false, || {
+        if out.is_null() { return Err("null copy split output".into()); }
+        let s = get(device)?.0.counters().metrics().bytes_copied_split;
+        let values = [s.over, s.attachment_read, s.resolve, s.other];
+        // SAFETY: ABI requires 4 writable u64 words.
+        unsafe { std::ptr::copy_nonoverlapping(values.as_ptr(), out, 4); }
+        Ok(true)
+    })
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn nmb_device_runtime_metrics_v3(
     device: *const NmbDevice, out: *mut u64, capacity_u64: u32, out_written: *mut u32,
 ) -> bool {

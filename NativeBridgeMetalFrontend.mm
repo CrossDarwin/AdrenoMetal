@@ -1453,7 +1453,17 @@ static uint64_t trimTurnipBoCache(uint64_t maxAgeS) {
     cacheTrim=(uint64_t (*)(uint64_t))dlsym(turnip,"tu_darwin_bo_cache_trim");
   }
  });
- return cacheTrim ? cacheTrim(maxAgeS) : 0;
+ static uint64_t (*importTrim)(uint64_t);
+ static dispatch_once_t importOnce;
+ dispatch_once(&importOnce,^{
+  if(!gLoaderPath.empty()) {
+   if(void *turnip=dlopen(gLoaderPath.c_str(),RTLD_NOW|RTLD_NOLOAD))
+    importTrim=(uint64_t (*)(uint64_t))dlsym(turnip,"tu_darwin_import_cache_trim");
+  }
+ });
+ uint64_t freed=cacheTrim ? cacheTrim(maxAgeS) : 0;
+ if(importTrim) freed+=importTrim(maxAgeS);
+ return freed;
 }
 extern "C" uint64_t native_bridge_metal_relieve_memory(void) {
  trimHeldImports(true);
@@ -1504,6 +1514,28 @@ static void watchImportPressure() {
    native_bridge_metal_relieve_memory();
   });
   dispatch_activate(source);
+  const char *pollEnv=getenv("METAL2VULKAN_PRESSURE_POLL");
+  if(pollEnv && strcmp(pollEnv,"1")==0) {
+   static dispatch_source_t pollTimer;
+   pollTimer=dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER,0,0,dispatch_get_global_queue(QOS_CLASS_UTILITY,0));
+   if(pollTimer) {
+    dispatch_source_set_timer(pollTimer,dispatch_time(DISPATCH_TIME_NOW,5*NSEC_PER_SEC),5*NSEC_PER_SEC,1*NSEC_PER_SEC);
+    dispatch_source_set_event_handler(pollTimer,^{
+     vm_statistics64_data_t vm{};
+     mach_msg_type_number_t count=HOST_VM_INFO64_COUNT;
+     if(host_statistics64(mach_host_self(),HOST_VM_INFO64,(host_info64_t)&vm,&count)==KERN_SUCCESS) {
+      const uint64_t freeBytes=(uint64_t)(vm.free_count+vm.speculative_count)*vm_page_size;
+      if(freeBytes<(256ull<<20)) {
+       gPressureEvents[0]++;
+       native_bridge_metal_relieve_memory();
+      } else if(!isRenderServer()) {
+       trimTurnipBoCache(5);
+      }
+     }
+    });
+    dispatch_activate(pollTimer);
+   }
+  }
  });
 }
 // The entry records the surface object the import itself retains, never the caller's: a hit may come with another object for the same
@@ -8262,6 +8294,9 @@ extern "C" size_t native_bridge_metal_telemetry(char *out,size_t size) {
    row("RT2 freed %llu allocate %llu ns %llu held-release %llu/%llu",(ull)m[18],(ull)m[19],(ull)m[20],(ull)m[30],(ull)m[31]);
    row("RT2 alloc-bytes texture %llu block %llu ring %llu stage %llu/%llu",(ull)m[21],(ull)m[22],(ull)m[23],(ull)m[24],(ull)m[25]);
    row("RT2 alloc-bytes take %llu/%llu first-use %llu ns %llu",(ull)m[26],(ull)m[27],(ull)m[28],(ull)m[29]);
+   uint64_t cs[4]={};
+   if(nmb_device_copy_split(gDevice,cs))
+    row("RT2c over %llu att %llu res %llu other %llu",(ull)cs[0],(ull)cs[1],(ull)cs[2],(ull)cs[3]);
   }
  }
  if(gDevice) {

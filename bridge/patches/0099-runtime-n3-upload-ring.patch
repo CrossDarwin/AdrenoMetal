@@ -1,0 +1,1108 @@
+From b08d927b1f4e24e16de9068a49b604e6fb0b7e89 Mon Sep 17 00:00:00 2001
+From: Jelly10086 <Oo40469600@outlook.com>
+Date: Tue, 1 Dec 2026 04:34:01 +0800
+Subject: [PATCH] runtime: N3 persistent per-CB and small-staging upload ring
+
+---
+ crates/metal2vulkan-runtime/src/command.rs  |   1 +
+ crates/metal2vulkan-runtime/src/counters.rs |  47 ++
+ crates/metal2vulkan-runtime/src/device.rs   |  41 +-
+ crates/metal2vulkan-runtime/src/memory.rs   |  16 +-
+ crates/metal2vulkan-runtime/src/ring.rs     | 650 +++++++++++++++++++-
+ crates/metal2vulkan-runtime/src/staging.rs  |  15 +-
+ crates/metal2vulkan-runtime/src/submit.rs   |  55 +-
+ 7 files changed, 809 insertions(+), 16 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/command.rs b/crates/metal2vulkan-runtime/src/command.rs
+index 2e438df2d..7238b48a3 100644
+--- a/crates/metal2vulkan-runtime/src/command.rs
++++ b/crates/metal2vulkan-runtime/src/command.rs
+@@ -1086,6 +1086,7 @@ impl Building {
+             let ready: Vec<vk::Semaphore> = self.presents.iter().map(|&(_, ready)| ready).collect();
+             self.last().binary = ready;
+             let end = self.stamps;
++            self.gpu.ring.flush(self.device.core())?;
+             self.close(&moves, end)
+         })();
+         if prof_on {
+diff --git a/crates/metal2vulkan-runtime/src/counters.rs b/crates/metal2vulkan-runtime/src/counters.rs
+index b10004a09..2b69f40b7 100644
+--- a/crates/metal2vulkan-runtime/src/counters.rs
++++ b/crates/metal2vulkan-runtime/src/counters.rs
+@@ -784,6 +784,11 @@ struct Atomics {
+     block_reuse_misses: AtomicU64,
+     block_reuse_evictions: AtomicU64,
+     block_reuse_bytes_held: AtomicU64,
++    upload_ring_hits: AtomicU64,
++    upload_ring_overflows: AtomicU64,
++    upload_ring_wraps: AtomicU64,
++    upload_ring_flushes: AtomicU64,
++    upload_ring_bytes_held: AtomicU64,
+     bytes_zeroed: AtomicU64,
+     takes_from_free_ranges: AtomicU64,
+     block_zero_fills: AtomicU64,
+@@ -1558,6 +1563,30 @@ impl Counters {
+         self.atomics.block_reuse_bytes_held.store(bytes, Relaxed);
+     }
+ 
++    /// One more write or small staging upload served by the persistent upload ring.
++    pub(crate) fn upload_ring_hit(&self, wrapped: bool) {
++        self.atomics.upload_ring_hits.fetch_add(1, Relaxed);
++        if wrapped {
++            self.atomics.upload_ring_wraps.fetch_add(1, Relaxed);
++        }
++    }
++
++    /// One more write or small staging upload that fell back from the persistent upload ring.
++    pub(crate) fn upload_ring_overflow(&self) {
++        self.atomics.upload_ring_overflows.fetch_add(1, Relaxed);
++    }
++
++    /// One more non-coherent cache flush executed on the persistent upload ring.
++    pub(crate) fn upload_ring_flush(&self) {
++        self.atomics.upload_ring_flushes.fetch_add(1, Relaxed);
++    }
++
++    /// Sets the bytes currently backed by the persistent upload ring
++    /// ([`Gauges::upload_ring_bytes_held`]).
++    pub(crate) fn set_upload_ring_bytes_held(&self, bytes: u64) {
++        self.atomics.upload_ring_bytes_held.store(bytes, Relaxed);
++    }
++
+     /// One more copy between a texture over a buffer and its image of its own, of `bytes`
+     /// ([`Metrics::over_copies`], [`Metrics::over_copy_bytes`]), which count in
+     /// [`Metrics::bytes_copied`] too, and where the bytes shaders reach of the buffer are in an
+@@ -2327,6 +2356,10 @@ impl Counters {
+             block_reuse_hits: a.block_reuse_hits.load(Relaxed),
+             block_reuse_misses: a.block_reuse_misses.load(Relaxed),
+             block_reuse_evictions: a.block_reuse_evictions.load(Relaxed),
++            upload_ring_hits: a.upload_ring_hits.load(Relaxed),
++            upload_ring_overflows: a.upload_ring_overflows.load(Relaxed),
++            upload_ring_wraps: a.upload_ring_wraps.load(Relaxed),
++            upload_ring_flushes: a.upload_ring_flushes.load(Relaxed),
+             bytes_zeroed: a.bytes_zeroed.load(Relaxed),
+             takes_from_free_ranges: a.takes_from_free_ranges.load(Relaxed),
+             block_zero_fills: a.block_zero_fills.load(Relaxed),
+@@ -2599,6 +2632,7 @@ impl Counters {
+             preprocess_used_bytes: a.preprocess_used_bytes.load(Relaxed),
+             preprocess_idle_bytes: a.preprocess_idle_bytes.load(Relaxed),
+             block_reuse_bytes_held: a.block_reuse_bytes_held.load(Relaxed),
++            upload_ring_bytes_held: a.upload_ring_bytes_held.load(Relaxed),
+         }
+     }
+ }
+@@ -2775,6 +2809,16 @@ pub struct Metrics {
+     /// Allocations evicted from the block reuse cache by byte cap, idle trim, or memory-pressure
+     /// purge (`METAL2VULKAN_BLOCK_REUSE=1`).
+     pub block_reuse_evictions: u64,
++    /// Writes (`set_bytes` / parameter blocks) and small staging uploads served from the
++    /// persistent upload ring (`METAL2VULKAN_UPLOAD_RING=1`).
++    pub upload_ring_hits: u64,
++    /// Writes or small staging uploads that overflowed the persistent upload ring (or exceeded
++    /// its single-write threshold) and fell back to the legacy chunk/staging path.
++    pub upload_ring_overflows: u64,
++    /// Cursor wrap-arounds inside the persistent upload ring (`METAL2VULKAN_UPLOAD_RING=1`).
++    pub upload_ring_wraps: u64,
++    /// Non-coherent `vkFlushMappedMemoryRanges` calls executed for the persistent upload ring.
++    pub upload_ring_flushes: u64,
+     /// Bytes of new buffers zeroed: [`Device::new_buffer`](crate::Device::new_buffer)'s from its
+     /// `zero_from` to the buffer's end, and a Managed buffer's device copy's past its copied bytes
+     /// ([`Device::new_managed_buffer`](crate::Device::new_managed_buffer)).
+@@ -3963,6 +4007,9 @@ pub struct Gauges {
+     /// Bytes currently held in the fence-retired block reuse cache (`METAL2VULKAN_BLOCK_REUSE=1`),
+     /// capped by `METAL2VULKAN_BLOCK_REUSE_CAP_MB` and trimmed to zero at rest or on purge.
+     pub block_reuse_bytes_held: u64,
++    /// Bytes currently backed by the persistent upload ring (`METAL2VULKAN_UPLOAD_RING=1`);
++    /// zero when disabled or shrunk idle on memory-pressure purge.
++    pub upload_ring_bytes_held: u64,
+ }
+ 
+ #[cfg(test)]
+diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
+index a2068c59c..3b4f78a03 100644
+--- a/crates/metal2vulkan-runtime/src/device.rs
++++ b/crates/metal2vulkan-runtime/src/device.rs
+@@ -266,6 +266,11 @@ pub(crate) fn block_reuse_allowed_value(value: Option<&std::ffi::OsStr>) -> bool
+     value == Some(std::ffi::OsStr::new("1"))
+ }
+ 
++/// N3 persistent upload ring kill-switch: enabled ONLY when `METAL2VULKAN_UPLOAD_RING=1` (default off).
++pub(crate) fn upload_ring_allowed_value(value: Option<&std::ffi::OsStr>) -> bool {
++    value == Some(std::ffi::OsStr::new("1"))
++}
++
+ pub(crate) fn parse_env_u64_default(value: Option<&std::ffi::OsStr>, default: u64) -> u64 {
+     value
+         .and_then(|v| v.to_str())
+@@ -432,6 +437,8 @@ pub(crate) struct Core {
+     pub(crate) limits: EncoderLimits,
+     /// The parameter ring.
+     pub(crate) ring: Ring,
++    /// Optional persistent per-CB/small-staging upload ring (`METAL2VULKAN_UPLOAD_RING=1`, default off).
++    pub(crate) upload_ring: Option<crate::ring::UploadRing>,
+     /// The device's own ranges a shader reaches by device address, live and lately freed, for a
+     /// lost device's fault report.
+     pub(crate) spans: crate::fault::Spans,
+@@ -856,6 +863,7 @@ impl Device {
+         answer(&mut properties.properties.limits);
+         let max_allocations = properties.properties.limits.max_memory_allocation_count;
+         let granularity = properties.properties.limits.buffer_image_granularity;
++        let non_coherent_atom_size = properties.properties.limits.non_coherent_atom_size.max(1);
+         let counters = Counters::new();
+         counters.set_fb_inpass_enabled(fb_inpass);
+         let caches = Caches::new(
+@@ -963,6 +971,30 @@ impl Device {
+             })
+             .fold(0, |bits, (index, _)| bits | 1 << index);
+ 
++        let upload_ring_config = crate::ring::UploadRingConfig::from_values(
++            upload_ring_allowed_value(std::env::var_os("METAL2VULKAN_UPLOAD_RING").as_deref()),
++            parse_env_u64_default(
++                std::env::var_os("METAL2VULKAN_UPLOAD_RING_KB").as_deref(),
++                2048,
++            ),
++            parse_env_u64_default(
++                std::env::var_os("METAL2VULKAN_UPLOAD_RING_MAX_WRITE_KB").as_deref(),
++                64,
++            ),
++        );
++        let ring_coherent = capabilities
++            .memory
++            .memory_types_as_slice()
++            .get(memory_types.ring as usize)
++            .is_some_and(|kind| {
++                kind.property_flags
++                    .contains(vk::MemoryPropertyFlags::HOST_COHERENT)
++            });
++        let upload_ring = crate::ring::UploadRing::new(
++            upload_ring_config,
++            ring_coherent,
++            non_coherent_atom_size,
++        );
+         let work = Work::new();
+         let alignment = memory::buffer_alignment(&device);
+         let reserve_idle_ns = parse_env_u64_default(
+@@ -1075,6 +1107,7 @@ impl Device {
+             copied_overs: AtomicUsize::new(0),
+             limits,
+             ring: Ring::new(),
++            upload_ring,
+             spans: crate::fault::Spans::default(),
+             obs3_cpu_tags: crate::obs3::Obs3CpuTagRegistry::default(),
+             ids: Ids::new(),
+@@ -2039,8 +2072,12 @@ impl Drop for Core {
+         self.occlusion.destroy(&self.device, &self.counters);
+         // SAFETY: the device is idle, and nothing records any more.
+         unsafe { self.own.destroy(self) };
+-        // SAFETY: the device is idle; nothing reads the ring.
++        // SAFETY: the device is idle; nothing reads the ring or upload ring.
+         let ring_blocks = unsafe { self.ring.destroy(&self.device) };
++        let upload_blocks = self
++            .upload_ring
++            .as_mut()
++            .map_or(0, |u| unsafe { u.destroy(&self.device, &self.counters) });
+         let filler = self.filler.take();
+         // SAFETY: the device is idle, and nothing made from it is left but these objects.
+         let zero_source = unsafe {
+@@ -2055,7 +2092,7 @@ impl Drop for Core {
+         // where the block-maker thread made them, every gauge reads zero only when the teardown
+         // has made its last Vulkan call, so a consumer whose last handle dropped in a handler can
+         // wait for that before it exits.
+-        for _ in 0..ring_blocks + usize::from(zero_source) {
++        for _ in 0..ring_blocks + upload_blocks + usize::from(zero_source) {
+             self.counters.fall(Gauge::Blocks);
+         }
+     }
+diff --git a/crates/metal2vulkan-runtime/src/memory.rs b/crates/metal2vulkan-runtime/src/memory.rs
+index f1ebe7d64..a10b3674d 100644
+--- a/crates/metal2vulkan-runtime/src/memory.rs
++++ b/crates/metal2vulkan-runtime/src/memory.rs
+@@ -3620,8 +3620,11 @@ impl Core {
+     /// enabled) so `m2v-blocks` releases them safely via `Wait::over` -> `BlockMappings::unmap` ->
+     /// `vkFreeMemory`.
+     pub(crate) fn release_kept_memory(&self) -> usize {
+-        // Pure A/B isolation + prevent reserve_suppressed sticking true when both switches are off.
+-        if !self.pool.policy.trim_reserves && !self.pool.policy.block_reuse {
++        // Pure A/B isolation + prevent reserve_suppressed sticking true when all switches are off.
++        if !self.pool.policy.trim_reserves
++            && !self.pool.policy.block_reuse
++            && self.upload_ring.is_none()
++        {
+             return 0;
+         }
+         // Strict lock order: drain empty PlaceBlocks off Pool::state first so returned blocks
+@@ -3654,7 +3657,14 @@ impl Core {
+         for class in MemoryClass::ALL {
+             self.pool.settle(&mut state, class);
+         }
+-        self.pool.changed.notify_all();
++        drop(state);
++        // Eviction priority: idle blocks first, then shrink idle upload ring backing (off Pool::state).
++        if let Some(upload) = self.upload_ring.as_ref() {
++            if upload.shrink_if_idle(self) {
++                marked += 1;
++            }
++        }
++        self.pool.wake_maker();
+         marked
+     }
+ }
+diff --git a/crates/metal2vulkan-runtime/src/ring.rs b/crates/metal2vulkan-runtime/src/ring.rs
+index b95dfd78f..562d4807f 100644
+--- a/crates/metal2vulkan-runtime/src/ring.rs
++++ b/crates/metal2vulkan-runtime/src/ring.rs
+@@ -36,13 +36,14 @@
+ //! the CPU gives, point the vertex function's range at (the translator's
+ //! `PushField::IndirectRange`). Nothing writes it after its first ask.
+ 
+-use crate::counters::{Gauge, Metric, Site};
++use crate::counters::{Counters, Gauge, Metric, Site};
+ use crate::device::{lock, Core};
+ use crate::error::Error;
+ use crate::fault::RangeKind;
+ use crate::floor;
+-use crate::memory::{self, Internal, Mapping};
++use crate::memory::{self, Internal, Loose, Mapping};
+ use ash::vk;
++use std::collections::VecDeque;
+ use std::ptr::NonNull;
+ use std::sync::{Condvar, Mutex, OnceLock, PoisonError};
+ 
+@@ -412,20 +413,35 @@ fn finish(device: &ash::Device, block: &RingBlock) -> Result<(u64, Mapping), Err
+     Ok((address, Mapping::new(host)))
+ }
+ 
+-/// A command buffer's part of the ring: the chunks it took, the last one being written.
++/// A command buffer's part of the ring: the chunks it took, the last one being written, plus any
++/// spans taken from the optional persistent upload ring (`METAL2VULKAN_UPLOAD_RING=1`).
+ #[derive(Default)]
+ pub(crate) struct Writes {
+     chunks: Vec<Chunk>,
+     /// Bytes used of the last chunk.
+     used: u64,
++    /// Span IDs allocated from `Core::upload_ring` by this command buffer (empty when disabled).
++    upload_spans: Vec<u64>,
++    /// Dirty `(start, end)` byte ranges in `Core::upload_ring` awaiting non-coherent flush before
++    /// commit (empty when coherent or disabled).
++    upload_dirty: Vec<(u64, u64)>,
+ }
+ 
+ impl Writes {
+-    /// Copies `bytes`, at most a chunk, into the ring at an address aligned to 16 bytes, and
+-    /// returns where it lies.
++    /// Copies `bytes`, at most a chunk, into the persistent upload ring when enabled and within
++    /// budget/capacity, or falls back to the legacy chunk ring at an address aligned to 16 bytes.
+     pub(crate) fn write(&mut self, core: &Core, bytes: &[u8]) -> Result<Placed, Error> {
+         let len = bytes.len() as u64;
+         debug_assert!(len <= CHUNK);
++        if let Some(upload) = core.upload_ring.as_ref() {
++            if let Some((span_id, placed, needs_flush)) = upload.write_bytes(core, bytes) {
++                self.upload_spans.push(span_id);
++                if needs_flush && len > 0 {
++                    self.upload_dirty.push((placed.offset, placed.offset + len));
++                }
++                return Ok(placed);
++            }
++        }
+         let start = self.used.next_multiple_of(ALIGN);
+         let chunk = match self.chunks.last() {
+             Some(chunk) if start + len <= CHUNK => {
+@@ -456,10 +472,632 @@ impl Writes {
+         })
+     }
+ 
+-    /// Gives the chunks back once the command buffer retired or never ran.
++    /// Flushes any non-coherent dirty byte ranges written into the persistent upload ring before
++    /// submission. No-op when coherent or when the upload ring was not used.
++    pub(crate) fn flush(&mut self, core: &Core) -> Result<(), Error> {
++        if self.upload_dirty.is_empty() {
++            return Ok(());
++        }
++        if let Some(upload) = core.upload_ring.as_ref() {
++            upload.flush_dirty(core, &self.upload_dirty)?;
++        }
++        self.upload_dirty.clear();
++        Ok(())
++    }
++
++    /// Stamps the GPU timeline fence progress `value` onto all upload-ring spans owned by this
++    /// command buffer once its final segment is submitted.
++    pub(crate) fn submitted(&self, core: &Core, value: u64) {
++        if !self.upload_spans.is_empty() {
++            if let Some(upload) = core.upload_ring.as_ref() {
++                upload.mark_fences(&self.upload_spans, value);
++            }
++        }
++    }
++
++    /// Gives the chunks and upload-ring spans back once the command buffer retired or never ran.
+     pub(crate) fn give_back(self, core: &Core) {
++        if !self.upload_spans.is_empty() {
++            if let Some(upload) = core.upload_ring.as_ref() {
++                upload.retire_spans(&self.upload_spans, core.done.completed());
++            }
++        }
+         if !self.chunks.is_empty() {
+             core.ring.give_back(self.chunks);
+         }
+     }
+ }
++
++/// Configuration for the opt-in persistent upload ring (`METAL2VULKAN_UPLOAD_RING=1`).
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub(crate) struct UploadRingConfig {
++    pub(crate) enabled: bool,
++    pub(crate) capacity: u64,
++    pub(crate) max_write: u64,
++}
++
++impl Default for UploadRingConfig {
++    fn default() -> Self {
++        Self {
++            enabled: false,
++            capacity: 2 << 20,
++            max_write: CHUNK,
++        }
++    }
++}
++
++impl UploadRingConfig {
++    /// Parses configuration values with safe Wired-memory clamps: capacity in `[64 KiB, 16 MiB]`,
++    /// single-write threshold in `[4 KiB, min(64 KiB, capacity / 2)]`.
++    pub(crate) fn from_values(enabled: bool, capacity_kb: u64, max_write_kb: u64) -> Self {
++        let capacity = (capacity_kb.clamp(64, 16 * 1024)) << 10;
++        let max_write = ((max_write_kb.clamp(4, 64)) << 10).min(capacity / 2);
++        Self {
++            enabled,
++            capacity,
++            max_write,
++        }
++    }
++}
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++enum UploadSpanState {
++    /// Held by an open recording CB or partial/unsubmitted upload; never reclaimed by fence.
++    Open,
++    /// Submitted to GPU; becomes reclaimable once completed timeline progress >= `fence`.
++    Fence(u64),
++    /// Retired (completed or cancelled/dropped before submit); reclaimable as soon as at front.
++    Retired,
++}
++
++#[derive(Clone, Copy, Debug)]
++struct UploadSpan {
++    start: u64,
++    state: UploadSpanState,
++}
++
++/// Pure circular-ring allocator with fence-based wrap and retirement.
++///
++/// Invariant: no returned `[offset..offset + len)` range ever overlaps any live (unretired) span.
++pub(crate) struct UploadRingArena {
++    capacity: u64,
++    max_write: u64,
++    head: u64,
++    spans: VecDeque<UploadSpan>,
++    front_id: u64,
++}
++
++impl UploadRingArena {
++    pub(crate) fn new(capacity: u64, max_write: u64) -> Self {
++        Self {
++            capacity,
++            max_write: max_write.min(capacity),
++            head: 0,
++            spans: VecDeque::new(),
++            front_id: 0,
++        }
++    }
++
++    pub(crate) fn is_idle(&self) -> bool {
++        self.spans.is_empty()
++    }
++
++    /// Reclaims contiguous front spans that are either `Retired` or `Fence(f)` with `f <= completed`.
++    pub(crate) fn reclaim(&mut self, completed: u64) -> usize {
++        let mut reclaimed = 0usize;
++        while let Some(front) = self.spans.front() {
++            let done = match front.state {
++                UploadSpanState::Retired => true,
++                UploadSpanState::Fence(f) => f <= completed,
++                UploadSpanState::Open => false,
++            };
++            if !done {
++                break;
++            }
++            self.spans.pop_front();
++            self.front_id += 1;
++            reclaimed += 1;
++        }
++        if self.spans.is_empty() {
++            self.head = 0;
++        }
++        reclaimed
++    }
++
++    /// Allocates `len` bytes aligned to `align` (power of two, >= 16) after reclaiming spans
++    /// retired by `completed`. Returns `Some((span_id, offset, wrapped))` on hit, or `None` on
++    /// overflow / size exceeding `max_write` (caller falls back to the legacy path).
++    pub(crate) fn alloc(&mut self, len: u64, align: u64, completed: u64) -> Option<(u64, u64, bool)> {
++        self.reclaim(completed);
++        let req = len.max(1);
++        if req > self.max_write || req > self.capacity {
++            return None;
++        }
++        let align = align.max(ALIGN);
++        let (start, wrapped) = match self.spans.front().map(|s| s.start) {
++            None => (0, false),
++            Some(tail) if self.head > tail => {
++                let after = self.head.next_multiple_of(align);
++                if after.checked_add(req).is_some_and(|e| e <= self.capacity) {
++                    (after, false)
++                } else if req <= tail {
++                    (0, true)
++                } else {
++                    return None;
++                }
++            }
++            Some(tail) => {
++                let after = self.head.next_multiple_of(align);
++                if after.checked_add(req).is_some_and(|e| e <= tail) {
++                    (after, false)
++                } else {
++                    return None;
++                }
++            }
++        };
++        let end = start + req;
++        let id = self.front_id + self.spans.len() as u64;
++        self.spans.push_back(UploadSpan {
++            start,
++            state: UploadSpanState::Open,
++        });
++        self.head = end;
++        Some((id, start, wrapped))
++    }
++
++    /// Transitions `id` to `Fence(fence)`. Safe no-op if `id` was already reclaimed.
++    pub(crate) fn mark_fence(&mut self, id: u64, fence: u64) {
++        if let Some(idx) = id.checked_sub(self.front_id).and_then(|d| usize::try_from(d).ok()) {
++            if let Some(span) = self.spans.get_mut(idx) {
++                span.state = UploadSpanState::Fence(fence);
++            }
++        }
++    }
++
++    /// Marks `id` retired (CB completed or dropped before submit). Safe no-op if already reclaimed.
++    pub(crate) fn retire_span(&mut self, id: u64) {
++        if let Some(idx) = id.checked_sub(self.front_id).and_then(|d| usize::try_from(d).ok()) {
++            if let Some(span) = self.spans.get_mut(idx) {
++                span.state = UploadSpanState::Retired;
++            }
++        }
++    }
++}
++
++/// Computes minimal sorted, coalesced `(offset, size)` flush ranges aligned to `atom_size` and
++/// clamped to `capacity` for `vkFlushMappedMemoryRanges`.
++pub(crate) fn flush_ranges_for(
++    dirty: &[(u64, u64)],
++    capacity: u64,
++    atom_size: u64,
++) -> Vec<(u64, u64)> {
++    if dirty.is_empty() || capacity == 0 {
++        return Vec::new();
++    }
++    let atom = atom_size.max(1);
++    let mut aligned: Vec<(u64, u64)> = dirty
++        .iter()
++        .filter(|&&(s, e)| s < e && s < capacity)
++        .map(|&(s, e)| {
++            let start = s - (s % atom);
++            let clamped_end = e.min(capacity);
++            let end = clamped_end.next_multiple_of(atom).min(capacity);
++            (start, end)
++        })
++        .collect();
++    if aligned.is_empty() {
++        return Vec::new();
++    }
++    aligned.sort_unstable_by_key(|&(s, e)| (s, e));
++    let mut merged: Vec<(u64, u64)> = Vec::with_capacity(aligned.len().min(2));
++    for (s, e) in aligned {
++        if let Some(last) = merged.last_mut() {
++            if s <= last.1 {
++                last.1 = last.1.max(e);
++                continue;
++            }
++        }
++        merged.push((s, e));
++    }
++    merged
++        .into_iter()
++        .map(|(s, e)| (s, e - s))
++        .collect()
++}
++
++struct UploadRingBacking {
++    buffer: vk::Buffer,
++    memory: vk::DeviceMemory,
++    address: u64,
++    host: Mapping,
++    len: u64,
++}
++
++struct UploadRingState {
++    arena: UploadRingArena,
++    backing: Option<UploadRingBacking>,
++}
++
++/// Persistently mapped upload ring for `set_bytes` and small staging uploads
++/// (`METAL2VULKAN_UPLOAD_RING=1`, default off).
++pub(crate) struct UploadRing {
++    config: UploadRingConfig,
++    coherent: bool,
++    non_coherent_atom_size: u64,
++    state: Mutex<UploadRingState>,
++}
++
++impl UploadRing {
++    /// Creates the upload ring when `config.enabled` is true, or `None` when disabled (zero
++    /// memory and bit-identical legacy behaviour).
++    pub(crate) fn new(
++        config: UploadRingConfig,
++        coherent: bool,
++        non_coherent_atom_size: u64,
++    ) -> Option<Self> {
++        if !config.enabled {
++            return None;
++        }
++        let atom = non_coherent_atom_size.max(1);
++        let capacity = config.capacity.next_multiple_of(atom.max(256));
++        Some(Self {
++            config: UploadRingConfig { capacity, ..config },
++            coherent,
++            non_coherent_atom_size: atom,
++            state: Mutex::new(UploadRingState {
++                arena: UploadRingArena::new(capacity, config.max_write),
++                backing: None,
++            }),
++        })
++    }
++
++    pub(crate) fn max_write(&self) -> u64 {
++        self.config.max_write
++    }
++
++    fn allocate_backing(core: &Core, len: u64) -> Result<UploadRingBacking, Error> {
++        let device = &core.device;
++        let info = vk::BufferCreateInfo::default()
++            .size(len)
++            .usage(floor::BUFFER_USAGE)
++            .sharing_mode(vk::SharingMode::EXCLUSIVE);
++        // SAFETY: the device is live and `len > 0`.
++        let buffer =
++            unsafe { device.create_buffer(&info, None) }.map_err(Error::vulkan("vkCreateBuffer"))?;
++        // SAFETY: `buffer` belongs to `device`.
++        let requirements = unsafe { device.get_buffer_memory_requirements(buffer) };
++        let mut flags =
++            vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
++        let allocate = vk::MemoryAllocateInfo::default()
++            .allocation_size(requirements.size.max(len))
++            .memory_type_index(core.memory_types.ring)
++            .push_next(&mut flags);
++        // SAFETY: the floor chose the ring memory type for `BUFFER_USAGE` and `bufferDeviceAddress`.
++        let allocated = unsafe {
++            memory::allocate(
++                device,
++                &core.counters,
++                core.max_allocations,
++                &allocate,
++                Some(Site::RingBlock),
++            )
++        };
++        let memory = match allocated {
++            Ok(memory) => memory,
++            Err(error) => {
++                // SAFETY: `buffer` is unused.
++                unsafe { device.destroy_buffer(buffer, None) };
++                return Err(error);
++            }
++        };
++        core.counters.count(Metric::BlocksMade);
++        let block = RingBlock { buffer, memory };
++        match finish(device, &block) {
++            Ok((address, host)) => {
++                (core.spans).made(block.buffer, address, len, RangeKind::RingBlock);
++                core.counters.set_upload_ring_bytes_held(len);
++                Ok(UploadRingBacking {
++                    buffer: block.buffer,
++                    memory: block.memory,
++                    address,
++                    host,
++                    len,
++                })
++            }
++            Err(error) => {
++                // SAFETY: nothing uses the block.
++                unsafe {
++                    device.destroy_buffer(block.buffer, None);
++                    memory::free(device, block.memory);
++                }
++                core.counters.fall(Gauge::Blocks);
++                Err(error)
++            }
++        }
++    }
++
++    fn ensure_backing<'a>(
++        state: &'a mut UploadRingState,
++        core: &Core,
++        len: u64,
++    ) -> Option<&'a UploadRingBacking> {
++        if state.backing.is_none() {
++            match Self::allocate_backing(core, len) {
++                Ok(backing) => state.backing = Some(backing),
++                Err(_) => return None,
++            }
++        }
++        state.backing.as_ref()
++    }
++
++    /// Writes `bytes` into the persistent upload ring. Returns `Some((span_id, placed, needs_flush))`
++    /// on hit, or `None` on overflow/threshold/allocation failure so the caller falls back cleanly.
++    pub(crate) fn write_bytes(&self, core: &Core, bytes: &[u8]) -> Option<(u64, Placed, bool)> {
++        let len = bytes.len() as u64;
++        if len > self.config.max_write {
++            core.counters.upload_ring_overflow();
++            return None;
++        }
++        let mut state = lock(&self.state);
++        if Self::ensure_backing(&mut state, core, self.config.capacity).is_none() {
++            core.counters.upload_ring_overflow();
++            return None;
++        }
++        let completed = core.done.completed();
++        let Some((span_id, offset, wrapped)) = state.arena.alloc(len, ALIGN, completed) else {
++            core.counters.upload_ring_overflow();
++            return None;
++        };
++        let backing = state.backing.as_ref().unwrap();
++        if !bytes.is_empty() {
++            // SAFETY: `offset..offset + len` is exclusively owned by this span inside the
++            // persistently mapped backing buffer until its fence retires.
++            unsafe {
++                std::ptr::copy_nonoverlapping(
++                    bytes.as_ptr(),
++                    backing.host.at(offset).as_ptr(),
++                    bytes.len(),
++                );
++            }
++        }
++        let placed = Placed {
++            address: backing.address + offset,
++            buffer: backing.buffer,
++            offset,
++        };
++        drop(state);
++        core.counters.upload_ring_hit(wrapped);
++        Some((span_id, placed, !self.coherent))
++    }
++
++    /// Reserves a `SPAN_ALIGN`-aligned staging slice for small texture uploads (`!read`).
++    /// Returns `None` on overflow so `Work::stage` falls back to the legacy staging path.
++    pub(crate) fn stage_alloc(
++        &self,
++        core: &Core,
++        len: u64,
++        align: u64,
++    ) -> Option<(u64, vk::Buffer, u64, Mapping)> {
++        if len == 0 || len > self.config.max_write {
++            core.counters.upload_ring_overflow();
++            return None;
++        }
++        let mut state = lock(&self.state);
++        if Self::ensure_backing(&mut state, core, self.config.capacity).is_none() {
++            core.counters.upload_ring_overflow();
++            return None;
++        }
++        let completed = core.done.completed();
++        let Some((span_id, offset, wrapped)) = state.arena.alloc(len, align, completed) else {
++            core.counters.upload_ring_overflow();
++            return None;
++        };
++        let backing = state.backing.as_ref().unwrap();
++        // SAFETY: `offset` lies inside the persistently mapped backing buffer.
++        let host = Mapping::new(unsafe { backing.host.at(offset) });
++        let buffer = backing.buffer;
++        drop(state);
++        core.counters.upload_ring_hit(wrapped);
++        Some((span_id, buffer, offset, host))
++    }
++
++    /// Issues `vkFlushMappedMemoryRanges` for non-coherent dirty spans. No-op when coherent.
++    pub(crate) fn flush_dirty(&self, core: &Core, dirty: &[(u64, u64)]) -> Result<(), Error> {
++        if self.coherent || dirty.is_empty() {
++            return Ok(());
++        }
++        let (memory, capacity) = {
++            let state = lock(&self.state);
++            let Some(backing) = state.backing.as_ref() else {
++                return Ok(());
++            };
++            (backing.memory, backing.len)
++        };
++        let ranges = flush_ranges_for(dirty, capacity, self.non_coherent_atom_size);
++        if ranges.is_empty() {
++            return Ok(());
++        }
++        let vk_ranges: Vec<vk::MappedMemoryRange<'_>> = ranges
++            .into_iter()
++            .map(|(offset, size)| {
++                let vk_size = if offset + size >= capacity {
++                    vk::WHOLE_SIZE
++                } else {
++                    size
++                };
++                vk::MappedMemoryRange::default()
++                    .memory(memory)
++                    .offset(offset)
++                    .size(vk_size)
++            })
++            .collect();
++        // SAFETY: `memory` is persistently mapped for the backing buffer's life and each range is
++        // aligned to `non_coherent_atom_size` (or extends to `WHOLE_SIZE`).
++        unsafe { core.device.flush_mapped_memory_ranges(&vk_ranges) }
++            .map_err(Error::vulkan("vkFlushMappedMemoryRanges"))?;
++        core.counters.upload_ring_flush();
++        Ok(())
++    }
++
++    pub(crate) fn mark_fences(&self, spans: &[u64], fence: u64) {
++        let mut state = lock(&self.state);
++        for &id in spans {
++            state.arena.mark_fence(id, fence);
++        }
++    }
++
++    pub(crate) fn retire_spans(&self, spans: &[u64], completed: u64) {
++        let mut state = lock(&self.state);
++        for &id in spans {
++            state.arena.retire_span(id);
++        }
++        state.arena.reclaim(completed);
++    }
++
++    /// Releases the upload ring backing when completely idle (e.g., on memory-pressure purge),
++    /// handing the memory off to `m2v-blocks` via `Loose::Staging` so idle Wired memory returns
++    /// to zero. Next write lazily re-allocates if needed.
++    pub(crate) fn shrink_if_idle(&self, core: &Core) -> bool {
++        let mut state = lock(&self.state);
++        state.arena.reclaim(core.done.completed());
++        if !state.arena.is_idle() {
++            return false;
++        }
++        let Some(backing) = state.backing.take() else {
++            return false;
++        };
++        drop(state);
++        (core.spans).freed(backing.buffer, core.pool.in_flight(), None);
++        core.counters.set_upload_ring_bytes_held(0);
++        // SAFETY: `arena.is_idle()` holds only after every span retired; no GPU work reads it.
++        unsafe {
++            core.pool.give_back_loose(Loose::Staging {
++                buffer: backing.buffer,
++                memory: backing.memory,
++            });
++        }
++        true
++    }
++
++    /// Destroys the upload ring backing at device teardown, returning 1 if a block was freed.
++    ///
++    /// # Safety
++    ///
++    /// No pending GPU work reads the upload ring.
++    pub(crate) unsafe fn destroy(&mut self, device: &ash::Device, counters: &Counters) -> usize {
++        let state = self
++            .state
++            .get_mut()
++            .unwrap_or_else(|error| error.into_inner());
++        state.arena.spans.clear();
++        state.arena.head = 0;
++        counters.set_upload_ring_bytes_held(0);
++        if let Some(backing) = state.backing.take() {
++            // SAFETY: by caller; freeing the memory unmaps it.
++            unsafe {
++                device.destroy_buffer(backing.buffer, None);
++                device.free_memory(backing.memory, None);
++            }
++            1
++        } else {
++            0
++        }
++    }
++}
++
++#[cfg(test)]
++mod n3_upload_ring_tests {
++    use super::*;
++    use crate::device::upload_ring_allowed_value;
++    use std::ffi::OsStr;
++
++    #[test]
++    fn n3_upload_ring_env_default_off_and_config_clamps() {
++        assert!(!upload_ring_allowed_value(None));
++        assert!(!upload_ring_allowed_value(Some(OsStr::new("0"))));
++        assert!(upload_ring_allowed_value(Some(OsStr::new("1"))));
++
++        // Disabled switch produces None -> zero backing, bit-identical legacy path.
++        assert!(UploadRing::new(UploadRingConfig::default(), true, 64).is_none());
++
++        let cfg = UploadRingConfig::from_values(true, 2048, 64);
++        assert_eq!(cfg.capacity, 2 << 20);
++        assert_eq!(cfg.max_write, 64 << 10);
++
++        // Clamp bounds: min 64 KiB (max_write clamped to capacity/2 = 32 KiB), max 16 MiB.
++        let small = UploadRingConfig::from_values(true, 16, 64);
++        assert_eq!(small.capacity, 64 << 10);
++        assert_eq!(small.max_write, 32 << 10);
++
++        let huge = UploadRingConfig::from_values(true, 999_999, 512);
++        assert_eq!(huge.capacity, 16 << 20);
++        assert_eq!(huge.max_write, 64 << 10);
++    }
++
++    #[test]
++    fn n3_upload_ring_wrap_fence_retirement_and_overflow_fallback() {
++        // 1024-byte ring, max single write 512 bytes.
++        let mut arena = UploadRingArena::new(1024, 512);
++
++        // Write > max_write returns None (overflow fallback).
++        assert!(arena.alloc(513, 16, 0).is_none());
++
++        // CB 1 writes 400 bytes [0..400), CB 2 writes 400 bytes [400..800).
++        let (s1, off1, w1) = arena.alloc(400, 16, 0).unwrap();
++        let (s2, off2, w2) = arena.alloc(400, 16, 0).unwrap();
++        assert_eq!((off1, w1), (0, false));
++        assert_eq!((off2, w2), (400, false));
++
++        // CB 3 asks for 300 bytes: [800..1100) exceeds 1024, wrap [0..300) blocked by live s1 -> overflow!
++        assert!(arena.alloc(300, 16, 0).is_none());
++
++        // Submit CB 1 at fence=5, CB 2 at fence=6.
++        arena.mark_fence(s1, 5);
++        arena.mark_fence(s2, 6);
++
++        // At completed=4, s1 is NOT retired -> STILL overflows (never overwrites in-flight bytes!).
++        assert!(arena.alloc(300, 16, 4).is_none());
++
++        // At completed=5, s1 retires -> [0..400) freed -> CB 3 wraps cleanly to offset 0!
++        let (s3, off3, w3) = arena.alloc(300, 16, 5).unwrap();
++        assert_eq!((off3, w3), (0, true));
++
++        // Now head=300, tail=400 (s2 still live at [400..800)):
++        // 112 bytes won't fit in [304..400) -> overflow!
++        assert!(arena.alloc(112, 16, 5).is_none());
++        // 80 bytes fits in [304..384) <= 400 without colliding with s2!
++        let (s4, off4, w4) = arena.alloc(80, 16, 5).unwrap();
++        assert_eq!((off4, w4), (304, false));
++
++        // At completed=5, s2 (fence=6) is still at front -> reclaim(5) reclaims 0.
++        assert_eq!(arena.reclaim(5), 0);
++        // At completed=1_000, s2 (fence=6) reclaims, leaving Open spans (s3, s4) untouched!
++        assert_eq!(arena.reclaim(1_000), 1);
++        assert!(!arena.is_idle());
++        arena.mark_fence(s3, 10);
++        arena.retire_span(s4);
++        assert_eq!(arena.reclaim(9), 0); // s3 (fence=10) still blocks front
++        assert_eq!(arena.reclaim(10), 2); // s3 retires, then s4 (Retired) retires too -> ring idle!
++        assert!(arena.is_idle());
++        assert_eq!(arena.head, 0);
++    }
++
++    #[test]
++    fn n3_upload_ring_non_coherent_flush_ranges_align_clamp_and_coalesce() {
++        // Atom size 64, capacity 1024:
++        // Two nearby spans [16..80) and [96..140) align to [0..128) and [64..192) -> coalesce to (0, 192).
++        let merged = flush_ranges_for(&[(16, 80), (96, 140)], 1024, 64);
++        assert_eq!(merged, vec![(0, 192)]);
++
++        // Wrapped CB wrote at tail [970..1020) and wrapped to [0..48) -> two minimal aligned ranges.
++        let wrapped = flush_ranges_for(&[(970, 1020), (0, 48)], 1024, 64);
++        assert_eq!(wrapped, vec![(0, 64), (960, 64)]);
++
++        // Unaligned capacity clamps end safely to capacity.
++        let clamped = flush_ranges_for(&[(990, 1000)], 1000, 64);
++        assert_eq!(clamped, vec![(960, 40)]);
++
++        // Empty input produces empty flush list.
++        assert!(flush_ranges_for(&[], 1024, 64).is_empty());
++    }
++}
+diff --git a/crates/metal2vulkan-runtime/src/staging.rs b/crates/metal2vulkan-runtime/src/staging.rs
+index 82fbc6dd2..a2f371780 100644
+--- a/crates/metal2vulkan-runtime/src/staging.rs
++++ b/crates/metal2vulkan-runtime/src/staging.rs
+@@ -240,6 +240,15 @@ pub(crate) enum Stage {
+         offset: u64,
+         host: Mapping,
+     },
++    /// Span `span_id` of the persistent upload ring (`METAL2VULKAN_UPLOAD_RING=1`), for small
++    /// texture uploads (`!read`).
++    UploadRing {
++        span_id: u64,
++        len: u64,
++        buffer: vk::Buffer,
++        offset: u64,
++        host: Mapping,
++    },
+     /// A staging buffer of its own, for a copy larger than the region.
+     Own(Arc<Staging>),
+ }
+@@ -248,7 +257,7 @@ impl Stage {
+     /// The buffer the copy reads or writes.
+     pub(crate) fn buffer(&self) -> vk::Buffer {
+         match self {
+-            Stage::Region { buffer, .. } => *buffer,
++            Stage::Region { buffer, .. } | Stage::UploadRing { buffer, .. } => *buffer,
+             Stage::Own(staging) => staging.buffer,
+         }
+     }
+@@ -256,7 +265,7 @@ impl Stage {
+     /// The copy's offset in [`buffer`](Self::buffer).
+     pub(crate) fn offset(&self) -> u64 {
+         match self {
+-            Stage::Region { offset, .. } => *offset,
++            Stage::Region { offset, .. } | Stage::UploadRing { offset, .. } => *offset,
+             Stage::Own(_) => 0,
+         }
+     }
+@@ -264,7 +273,7 @@ impl Stage {
+     /// The host address of the copy's first byte.
+     pub(crate) fn host(&self) -> NonNull<u8> {
+         match self {
+-            Stage::Region { host, .. } => host.get(),
++            Stage::Region { host, .. } | Stage::UploadRing { host, .. } => host.get(),
+             Stage::Own(staging) => staging.mapping.get(),
+         }
+     }
+diff --git a/crates/metal2vulkan-runtime/src/submit.rs b/crates/metal2vulkan-runtime/src/submit.rs
+index 91f9a3a59..a2b937651 100644
+--- a/crates/metal2vulkan-runtime/src/submit.rs
++++ b/crates/metal2vulkan-runtime/src/submit.rs
+@@ -318,6 +318,8 @@ pub(crate) struct Upload {
+     /// The staging region's spans its copies use, and their bytes.
+     spans: Vec<u64>,
+     span_bytes: u64,
++    /// Persistent upload-ring spans used by small texture uploads (`METAL2VULKAN_UPLOAD_RING=1`).
++    upload_ring_spans: Vec<u64>,
+     /// Where a surface waits for the moves this upload records ([`Work::ready_point`]): set to
+     /// the progress value of the submission that takes it, 0 until then.
+     ready: Option<Arc<AtomicU64>>,
+@@ -386,6 +388,7 @@ impl Upload {
+                 staging: 0,
+                 spans: Vec::new(),
+                 span_bytes: 0,
++                upload_ring_spans: Vec::new(),
+                 ready: None,
+                 homes: Vec::new(),
+                 prune_at: HOMES_PRUNE,
+@@ -815,8 +818,14 @@ impl Work {
+             record(device, upload.command)
+         });
+         if recorded.is_err() {
+-            if let Some(Stage::Region { number, .. }) = stage {
+-                self.give_up(*number);
++            match stage {
++                Some(Stage::Region { number, .. }) => self.give_up(*number),
++                Some(Stage::UploadRing { span_id, .. }) => {
++                    if let Some(upload) = core.upload_ring.as_ref() {
++                        upload.retire_spans(&[*span_id], core.done.completed());
++                    }
++                }
++                _ => {}
+             }
+         }
+         recorded
+@@ -984,6 +993,17 @@ impl Work {
+                 let spans: u64 = state.unsent().map(|upload| upload.span_bytes).sum();
+                 half = spans >= REGION_LEN / 2;
+             }
++            Some(Stage::UploadRing {
++                span_id,
++                offset,
++                len,
++                ..
++            }) => {
++                if let Some(ring) = core.upload_ring.as_ref() {
++                    ring.flush_dirty(core, &[(*offset, offset.saturating_add(*len))])?;
++                }
++                upload.upload_ring_spans.push(*span_id);
++            }
+             Some(Stage::Own(staging)) => upload.held.push(Held::Staging(Arc::clone(staging))),
+             None => {}
+         }
+@@ -1012,6 +1032,26 @@ impl Work {
+     /// [`Error::Vulkan`] with `VK_ERROR_DEVICE_LOST` where the device is lost while the call
+     /// waits.
+     pub(crate) fn stage(&self, core: &Arc<Core>, len: u64, read: bool) -> Result<Stage, Error> {
++        if !read {
++            if let Some(upload) = core.upload_ring.as_ref() {
++                if len <= upload.max_write() {
++                    if self.lock().closed {
++                        return Err(Error::Quiesced);
++                    }
++                    if let Some((span_id, buffer, offset, host)) =
++                        upload.stage_alloc(core, len, crate::staging::SPAN_ALIGN)
++                    {
++                        return Ok(Stage::UploadRing {
++                            span_id,
++                            len,
++                            buffer,
++                            offset,
++                            host,
++                        });
++                    }
++                }
++            }
++        }
+         if len > REGION_LEN {
+             if self.lock().closed {
+                 return Err(Error::Quiesced);
+@@ -1576,6 +1616,11 @@ impl WorkState {
+                     region.ring.set(number, At::Submitted(value));
+                 }
+             }
++            if !upload.upload_ring_spans.is_empty() {
++                if let Some(ring) = core.upload_ring.as_ref() {
++                    ring.mark_fences(&upload.upload_ring_spans, value);
++                }
++            }
+             for image in upload.homes.drain(..).filter_map(|home| home.upgrade()) {
+                 // One an upload copied to or from was moved before its copy, and is held.
+                 if let Some(homing) = image.homing() {
+@@ -2144,6 +2189,7 @@ impl WorkState {
+             pending.value = value;
+             if error.is_none() {
+                 pending.gpu.fences.submitted(value);
++                pending.gpu.ring.submitted(core, value);
+             }
+         }
+         (self.carried).extend((batch.finished.iter()).map(|(_, pending, _)| (pending.seq, value)));
+@@ -2973,6 +3019,11 @@ impl Upload {
+     /// submission completed, or ended at a loss, or where it never went. Answers its two
+     /// timestamps where it completed and both read.
+     pub(crate) fn retire(self, core: &Core, end: times::OwnEnd) -> Option<(u64, u64)> {
++        if !self.upload_ring_spans.is_empty() {
++            if let Some(ring) = core.upload_ring.as_ref() {
++                ring.retire_spans(&self.upload_ring_spans, core.done.completed());
++            }
++        }
+         let read = times::retire_own(core, self.stamps, end);
+         core.recorders.give_back(core, self.recorder);
+         read
+-- 
+2.50.1 (Apple Git-155)
+

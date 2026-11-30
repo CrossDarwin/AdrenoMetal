@@ -477,6 +477,33 @@ static id deviceForPort(unsigned port) {
         else unsetenv("METAL2VULKAN_ASYNC_PSO");
         if (bootArgSet("m2v-caps-strict=1")) setenv("METAL2VULKAN_CAPS_STRICT", "1", 1);
         else unsetenv("METAL2VULKAN_CAPS_STRICT");
+        // N2: Pass Fusion v2, Vulkan binding/push-constant opt, and Turnip qualified large-area GMEM profiling (all default OFF).
+        if (bootArgSet("m2v-pass-fusion-v2=1")) setenv("METAL2VULKAN_PASS_FUSION_V2", "1", 1);
+        else unsetenv("METAL2VULKAN_PASS_FUSION_V2");
+        if (bootArgSet("m2v-desc-opt=1")) setenv("METAL2VULKAN_DESC_OPT", "1", 1);
+        else unsetenv("METAL2VULKAN_DESC_OPT");
+        if (bootArgSet("tu-gmem-qual=1")) setenv("TU_DARWIN_GMEM_QUAL", "1", 1);
+        else unsetenv("TU_DARWIN_GMEM_QUAL");
+        // N3: Block reuse, persistent upload ring, import reuse, and low-free-RAM pressure poll (all default OFF).
+        if (bootArgSet("m2v-block-reuse=1")) setenv("METAL2VULKAN_BLOCK_REUSE", "1", 1);
+        else unsetenv("METAL2VULKAN_BLOCK_REUSE");
+        if (bootArgSet("m2v-upload-ring=1")) setenv("METAL2VULKAN_UPLOAD_RING", "1", 1);
+        else unsetenv("METAL2VULKAN_UPLOAD_RING");
+        const bool isCompEarly = getprogname() && (!strcmp(getprogname(), "WindowServer") || !strcmp(getprogname(), "backboardd"));
+        if (bootArgSet("m2v-import-reuse=1")) {
+            setenv("TU_DARWIN_IMPORT_REUSE", "1", 1);
+            setenv("TU_DARWIN_IMPORT_CACHE_MAX_MB", isCompEarly ? "48" : "16", 1);
+            setenv("TU_DARWIN_IMPORT_CACHE_MAX_BO_MB", isCompEarly ? "8" : "4", 1);
+            setenv("TU_DARWIN_IMPORT_CACHE_MAX_ENTRIES", isCompEarly ? "32" : "16", 1);
+            setenv("TU_DARWIN_IMPORT_CACHE_IDLE_S", "2", 1);
+        } else {
+            unsetenv("TU_DARWIN_IMPORT_REUSE");
+        }
+        if (bootArgSet("m2v-pressure-poll=1")) setenv("METAL2VULKAN_PRESSURE_POLL", "1", 1);
+        else unsetenv("METAL2VULKAN_PRESSURE_POLL");
+        // N4.1: Co-located Turnip native 2D BGRA8 executor (default OFF).
+        if (bootArgSet("m2v-native-2d=1")) setenv("TU_DARWIN_NATIVE_2D", "1", 1);
+        else unsetenv("TU_DARWIN_NATIVE_2D");
         // m2v-pass-fusion=0: disable OPT-PF Part A same-CB adjacent safe render-encoder fusion (default 1 after #678/#681 KEEP).
         if (bootArgSet("m2v-pass-fusion=0")) unsetenv("METAL2VULKAN_PASS_FUSION");
         else setenv("METAL2VULKAN_PASS_FUSION", "1", 1);
@@ -510,10 +537,15 @@ static id deviceForPort(unsigned port) {
         else unsetenv("NATIVE_METAL_IMPORT_IDLE_MS");
         if (bootArgSet("tu-bo-cache-trim=0")) unsetenv("TU_DARWIN_BO_CACHE_IDLE_TRIM");
         else setenv("TU_DARWIN_BO_CACHE_IDLE_TRIM", "1", 1);
+        const bool tightBoCache = !bootArgSet("tu-bo-cache-tight=0");
         if (bootArgValue("tu-bo-cache-max-bo-mb=", m6Val, sizeof m6Val)) setenv("TU_DARWIN_BO_CACHE_MAX_BO_MB", m6Val, 1);
-        else setenv("TU_DARWIN_BO_CACHE_MAX_BO_MB", isCompositor ? "16" : "8", 1);
+        else setenv("TU_DARWIN_BO_CACHE_MAX_BO_MB", tightBoCache ? (isCompositor ? "8" : "2") : (isCompositor ? "16" : "8"), 1);
         if (bootArgValue("tu-bo-cache-max-mb=", m6Val, sizeof m6Val)) setenv("TU_DARWIN_BO_CACHE_MAX_MB", m6Val, 1);
-        else setenv("TU_DARWIN_BO_CACHE_MAX_MB", isCompositor ? "48" : "16", 1);
+        else setenv("TU_DARWIN_BO_CACHE_MAX_MB", tightBoCache ? (isCompositor ? "24" : "4") : (isCompositor ? "48" : "16"), 1);
+        if (bootArgValue("m2v-block-reuse-cap-mb=", m6Val, sizeof m6Val)) setenv("METAL2VULKAN_BLOCK_REUSE_CAP_MB", m6Val, 1);
+        else setenv("METAL2VULKAN_BLOCK_REUSE_CAP_MB", isCompositor ? "32" : "12", 1);
+        if (bootArgValue("m2v-upload-ring-kb=", m6Val, sizeof m6Val)) setenv("METAL2VULKAN_UPLOAD_RING_KB", m6Val, 1);
+        else setenv("METAL2VULKAN_UPLOAD_RING_KB", isCompositor ? "2048" : "512", 1);
         // tu-autotune=0..4: M5.0 promoted default ON = profiled (tu-autotune=1); =0 restores legacy bandwidth mode.
         unsetenv("TU_AUTOTUNE_ALGO");
         unsetenv("TU_AUTOTUNE_FLAGS");

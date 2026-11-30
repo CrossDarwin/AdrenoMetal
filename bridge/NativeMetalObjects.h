@@ -528,6 +528,8 @@ void nmb_gpu_diagnostic_hook(void (*hook)(uint32_t,uint64_t,uint64_t,uint64_t));
    shared take, private take; first-use waits/ns; held releases/bytes.
    Version-1 statistics queries return false under runtime v2; their layouts are not equivalent. */
 bool nmb_device_runtime_metrics(const NmbDevice *, uint64_t *out);
+/* N0/N3 diag copy split (4 u64 words: over, attachment_read, resolve, other). */
+bool nmb_device_copy_split(const NmbDevice *, uint64_t out[4]);
 /* Version-3 Phase-1 observation metrics (48 u64 words; does not require SHENG_DIAG=1).
    Writes min(capacity_u64, 48) words into out and stores actual written count in *out_written when non-null.
    Layout: [0]=3; [1..3] bound_dispatches, address_dispatches, rendering_interrupts;
