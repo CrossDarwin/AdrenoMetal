@@ -1649,10 +1649,6 @@ pub extern "C" fn nmb_function_release(function: *mut NmbFunction) {
     release(function)
 }
 
-fn same_device(a: &Device, b: &Device) -> bool {
-    std::ptr::eq(a.raw().device, b.raw().device)
-}
-
 pub struct NmbArgumentEncoder {
     device: Device,
     layout: ArgumentBufferLayout,

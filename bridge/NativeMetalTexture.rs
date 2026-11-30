@@ -217,9 +217,6 @@ impl Texture {
     pub(crate) fn backing_identity(&self) -> usize {
         Arc::as_ptr(&self.backing) as usize
     }
-    pub(crate) fn device(&self) -> &rt::Device {
-        &self.device
-    }
 
     pub(crate) fn placed(
         raw: rt::Texture,
