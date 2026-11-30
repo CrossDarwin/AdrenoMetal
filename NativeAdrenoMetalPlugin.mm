@@ -465,6 +465,8 @@ static id deviceForPort(unsigned port) {
         else unsetenv("METAL2VULKAN_HONEST_SAMPLES");
         if (bootArgSet("m2v-wait-sched-surface=0")) setenv("METAL2VULKAN_WAIT_SCHED_SURFACE", "0", 1);
         else unsetenv("METAL2VULKAN_WAIT_SCHED_SURFACE");
+        if (bootArgSet("m2v-thread-qos=0")) setenv("METAL2VULKAN_THREAD_QOS", "0", 1);
+        else unsetenv("METAL2VULKAN_THREAD_QOS");
         if (bootArgSet("diag=1") || bootArgSet("gpu-trace=1")) setenv("SHENG_DIAG", "1", 1);
         else unsetenv("SHENG_DIAG");
         if (getenv("SHENG_DIAG")) {

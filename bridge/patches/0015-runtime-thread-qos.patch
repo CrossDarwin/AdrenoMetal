@@ -1,0 +1,151 @@
+diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
+index 27cb73372..0abee16d6 100644
+--- a/crates/metal2vulkan-runtime/src/device.rs
++++ b/crates/metal2vulkan-runtime/src/device.rs
+@@ -1396,14 +1396,72 @@ pub(crate) fn start(
+ }
+ 
+ /// Starts a runtime thread that serves `core` in `role`.
++// Darwin <sys/qos.h> ABI values (stable since macOS 10.10 / iOS 8).
++const QOS_CLASS_USER_INTERACTIVE: u32 = 0x21;
++const QOS_CLASS_USER_INITIATED: u32 = 0x19;
++const QOS_CLASS_UTILITY: u32 = 0x11;
++
++#[cfg(target_vendor = "apple")]
++unsafe extern "C" {
++    fn pthread_set_qos_class_self_np(qos_class: u32, relative_priority: libc::c_int) -> libc::c_int;
++    #[cfg(test)]
++    fn pthread_get_qos_class_np(
++        pthread: libc::pthread_t,
++        qos_class: *mut u32,
++        relative_priority: *mut libc::c_int,
++    ) -> libc::c_int;
++}
++
++/// Kill-switch for per-role runtime thread QoS (`METAL2VULKAN_THREAD_QOS=0` disables).
++fn thread_qos_allowed_value(value: Option<&std::ffi::OsStr>) -> bool {
++    match value.and_then(|v| v.to_str()).map(|s| s.trim()) {
++        Some(s) if s == "0" || s.eq_ignore_ascii_case("false") || s.eq_ignore_ascii_case("off") || s.eq_ignore_ascii_case("no") => false,
++        _ => true,
++    }
++}
++
++/// Target Darwin QoS class per runtime worker role.
++/// Submit/Complete sit on the frame submission and fence-completion critical path;
++/// Blocks serves ahead-of-need and synchronous pool waits (avoid inversion);
++/// Reaper runs asynchronous object frees and cache writes off the frame path.
++fn role_qos_class(role: Role) -> Option<u32> {
++    match role {
++        Role::Submit | Role::Complete => Some(QOS_CLASS_USER_INTERACTIVE),
++        Role::Blocks => Some(QOS_CLASS_USER_INITIATED),
++        Role::Reaper => Some(QOS_CLASS_UTILITY),
++        Role::None => None,
++    }
++}
++
++fn apply_thread_qos(role: Role, enabled: bool) -> Option<u32> {
++    if !enabled {
++        return None;
++    }
++    let qos = role_qos_class(role)?;
++    #[cfg(target_vendor = "apple")]
++    {
++        // SAFETY: `pthread_set_qos_class_self_np` operates only on the calling thread and
++        // returns an error code without unwinding if rejected by the OS.
++        let rc = unsafe { pthread_set_qos_class_self_np(qos, 0) };
++        if rc == 0 { Some(qos) } else { None }
++    }
++    #[cfg(not(target_vendor = "apple"))]
++    {
++        let _ = qos;
++        None
++    }
++}
++
+ fn spawn(name: &str, core: &Arc<Core>, role: Role, body: fn(Arc<Core>)) -> Result<Runner, Error> {
+     let ended = Arc::new(Ended::default());
+     let ending = Ending(Arc::clone(&ended));
+     let core = Arc::clone(core);
+     let counters = core.counters.clone();
++    let qos_enabled = thread_qos_allowed_value(std::env::var_os("METAL2VULKAN_THREAD_QOS").as_deref());
+     let handle = start(name, &counters, move || {
+         let _ending = ending;
+         SERVES.set((Arc::as_ptr(&core) as usize, role));
++        let _ = apply_thread_qos(role, qos_enabled);
+         body(core);
+     })
+     .map_err(Error::Thread)?;
+@@ -2006,3 +2064,73 @@ mod opt_b1_device_tests {
+         );
+     }
+ }
++
++#[cfg(test)]
++mod thread_qos_tests {
++    use super::*;
++    use std::ffi::OsStr;
++
++    #[test]
++    fn thread_qos_env_toggle_and_role_mapping() {
++        assert!(thread_qos_allowed_value(None));
++        assert!(thread_qos_allowed_value(Some(OsStr::new(""))));
++        assert!(thread_qos_allowed_value(Some(OsStr::new("1"))));
++        assert!(thread_qos_allowed_value(Some(OsStr::new("true"))));
++        assert!(!thread_qos_allowed_value(Some(OsStr::new("0"))));
++        assert!(!thread_qos_allowed_value(Some(OsStr::new("false"))));
++        assert!(!thread_qos_allowed_value(Some(OsStr::new("OFF"))));
++        assert!(!thread_qos_allowed_value(Some(OsStr::new("no"))));
++
++        assert_eq!(role_qos_class(Role::Submit), Some(QOS_CLASS_USER_INTERACTIVE));
++        assert_eq!(role_qos_class(Role::Complete), Some(QOS_CLASS_USER_INTERACTIVE));
++        assert_eq!(role_qos_class(Role::Blocks), Some(QOS_CLASS_USER_INITIATED));
++        assert_eq!(role_qos_class(Role::Reaper), Some(QOS_CLASS_UTILITY));
++        assert_eq!(role_qos_class(Role::None), None);
++    }
++
++    #[cfg(target_vendor = "apple")]
++    #[test]
++    fn thread_qos_applies_to_spawned_apple_threads() {
++        for (role, expected) in [
++            (Role::Submit, QOS_CLASS_USER_INTERACTIVE),
++            (Role::Complete, QOS_CLASS_USER_INTERACTIVE),
++            (Role::Blocks, QOS_CLASS_USER_INITIATED),
++            (Role::Reaper, QOS_CLASS_UTILITY),
++        ] {
++            let applied = std::thread::spawn(move || {
++                let res = apply_thread_qos(role, true);
++                let mut actual_qos: u32 = 0;
++                let mut actual_rel: libc::c_int = -1;
++                let rc = unsafe {
++                    pthread_get_qos_class_np(libc::pthread_self(), &mut actual_qos, &mut actual_rel)
++                };
++                (res, rc, actual_qos, actual_rel)
++            })
++            .join()
++            .expect("worker thread panicked");
++            assert_eq!(applied, (Some(expected), 0, expected, 0));
++        }
++
++        let disabled = std::thread::spawn(|| {
++            let mut before_qos: u32 = 0;
++            let mut before_rel: libc::c_int = 0;
++            let rc0 = unsafe {
++                pthread_get_qos_class_np(libc::pthread_self(), &mut before_qos, &mut before_rel)
++            };
++            let res = apply_thread_qos(Role::Reaper, false);
++            let mut after_qos: u32 = 0;
++            let mut after_rel: libc::c_int = 0;
++            let rc1 = unsafe {
++                pthread_get_qos_class_np(libc::pthread_self(), &mut after_qos, &mut after_rel)
++            };
++            (rc0, rc1, res, before_qos, after_qos, before_rel, after_rel)
++        })
++        .join()
++        .expect("disabled worker thread panicked");
++        assert_eq!(disabled.0, 0);
++        assert_eq!(disabled.1, 0);
++        assert_eq!(disabled.2, None);
++        assert_eq!(disabled.3, disabled.4);
++        assert_eq!(disabled.5, disabled.6);
++    }
++}
