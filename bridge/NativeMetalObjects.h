@@ -271,6 +271,15 @@ NmbFunction *nmb_function_new_required_constants(NmbLibrary *, const char *name,
 /* nmb_function_new_specialized, with every declared constant the caller left out set to zero (false for a bool). */
 NmbFunction *nmb_function_new_specialized_zero_rest(NmbLibrary *, const char *name, const struct NmbConstant *constants, uint32_t count);
 void nmb_function_release(NmbFunction *);
+struct NmbArgumentDescriptor {
+    uint64_t data_type;
+    uint64_t index;
+    uint64_t array_length;
+    uint64_t access;
+    uint64_t texture_type;
+    uint64_t constant_block_alignment;
+};
+NmbArgumentEncoder *nmb_device_new_argument_encoder(const NmbDevice *, const struct NmbArgumentDescriptor *descriptors, size_t count);
 NmbArgumentEncoder *nmb_function_new_argument_encoder(const NmbFunction *, uint64_t buffer_index);
 void nmb_argument_encoder_release(NmbArgumentEncoder *);
 uint64_t nmb_argument_encoder_encoded_length(const NmbArgumentEncoder *);

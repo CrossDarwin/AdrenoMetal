@@ -4,11 +4,11 @@
 //! checked conversions; a value it does not know fails the call (never a substitute). Failures leave their reason in a per-thread
 //! string, and no call unwinds into C.
 
-use metal2vulkan::bind::{ArgumentBufferLayout, ArgumentType, SamplerDescriptor, ARGUMENT_HANDLE_BYTES};
+use metal2vulkan::bind::{ArgumentBufferLayout, ArgumentDescriptor, ArgumentType, SamplerDescriptor, ARGUMENT_HANDLE_BYTES};
 use metal2vulkan::metal::state::{DepthStencilDescriptor, StencilDescriptor};
 use metal2vulkan::library::{FunctionConstantValue, FunctionConstantValues};
 use metal2vulkan::metal::{
-    BlendFactor, BlendOperation, ColorWriteMask, CompareFunction, CullMode, DataType, DepthClipMode, IndexType, PixelFormat, PrimitiveTopologyClass,
+    BindingAccess, BlendFactor, BlendOperation, ColorWriteMask, CompareFunction, CullMode, DataType, DepthClipMode, IndexType, PixelFormat, PrimitiveTopologyClass,
     PrimitiveType, RenderStages, SamplerAddressMode, SamplerBorderColor, SamplerMinMagFilter, SamplerMipFilter, StencilOperation, TextureType,
     TessellationControlPointIndexType, TessellationFactorFormat, TessellationFactorStepFunction, TessellationPartitionMode, TextureUsage,
     TextureSwizzle, TextureSwizzleChannels, TriangleFillMode, VertexFormat, VertexStepFunction, Winding,
@@ -744,6 +744,7 @@ pub(crate) const PUBLIC_ANSWERS: &[(&str, u32)] = &[
     ("isDepth24Stencil8PixelFormatSupported", 1),
     ("areProgrammableSamplePositionsSupported", 1),
     ("supports32BitFloatFiltering", 1),
+    ("supportsBCTextureCompression", 1),
     ("supportsMemorylessRenderTargets", 1),
     ("supportsSamplerReductionMode", 1),
     ("supportsYCBCRFormats12", 1),
@@ -1701,6 +1702,74 @@ impl NmbArgumentEncoder {
         unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), pointer.as_ptr(), bytes.len()) };
         buffer.did_modify_range(offset, ARGUMENT_HANDLE_BYTES).map_err(e("argument buffer range"))
     }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct NmbArgumentDescriptor {
+    pub data_type: u64,
+    pub index: u64,
+    pub array_length: u64,
+    pub access: u64,
+    pub texture_type: u64,
+    pub constant_block_alignment: u64,
+}
+
+/// Validates and builds an `ArgumentBufferLayout` from explicit `MTLArgumentDescriptor` records
+/// (`newArgumentEncoderWithArguments:`). Rejects invalid Metal enum values, layout errors, and
+/// argument handle types that `NmbArgumentEncoder` does not encode yet.
+pub(crate) fn build_argument_layout(descriptors: &[NmbArgumentDescriptor]) -> Result<ArgumentBufferLayout, String> {
+    let mut converted = Vec::with_capacity(descriptors.len());
+    for (position, d) in descriptors.iter().enumerate() {
+        let data_type = raw::<DataType>(d.data_type, "argument data type")
+            .map_err(|msg| format!("argument[{position}]: {msg}"))?;
+        let index = narrow(d.index).map_err(|msg| format!("argument[{position}] index: {msg}"))?;
+        let mut arg = ArgumentDescriptor::new(data_type, index);
+        arg.array_length = narrow(d.array_length).map_err(|msg| format!("argument[{position}] arrayLength: {msg}"))?;
+        arg.access = raw::<BindingAccess>(d.access, "argument access")
+            .map_err(|msg| format!("argument[{position}]: {msg}"))?;
+        arg.texture_type = raw::<TextureType>(d.texture_type, "argument textureType")
+            .map_err(|msg| format!("argument[{position}]: {msg}"))?;
+        arg.constant_block_alignment = narrow(d.constant_block_alignment)
+            .map_err(|msg| format!("argument[{position}] constantBlockAlignment: {msg}"))?;
+        converted.push(arg);
+    }
+    let layout = ArgumentBufferLayout::from_descriptors(&converted).map_err(e("argument encoder"))?;
+    for member in &layout.members {
+        match member.ty {
+            ArgumentType::Buffer | ArgumentType::Texture | ArgumentType::Sampler | ArgumentType::Constant => {}
+            unsupported => {
+                return Err(format!(
+                    "argument encoder: unsupported argument descriptor type {unsupported:?} at index {}",
+                    member.id
+                ));
+            }
+        }
+    }
+    Ok(layout)
+}
+
+/// # Safety
+/// `descriptors` points to `count` initialized records (or is null when `count == 0`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nmb_device_new_argument_encoder(
+    device: *const NmbDevice,
+    descriptors: *const NmbArgumentDescriptor,
+    count: usize,
+) -> *mut NmbArgumentEncoder {
+    guard(std::ptr::null_mut(), || {
+        let device = get(device)?.0.clone();
+        let slice = if count == 0 {
+            &[]
+        } else if descriptors.is_null() {
+            return Err("argument encoder: null descriptors".into());
+        } else {
+            // SAFETY: caller's counted array contract.
+            unsafe { std::slice::from_raw_parts(descriptors, count) }
+        };
+        let layout = build_argument_layout(slice)?;
+        Ok(boxed(NmbArgumentEncoder { device, layout, target: None }))
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -5105,5 +5174,84 @@ mod worker_start_tests {
         assert_eq!(STARTED.load(Ordering::SeqCst), 4);
         nmb_device_release(device);
         std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod argument_encoder_tests {
+    use super::*;
+
+    fn desc(data_type: DataType, index: u32) -> NmbArgumentDescriptor {
+        NmbArgumentDescriptor {
+            data_type: data_type.as_raw() as u64,
+            index: index as u64,
+            array_length: 0,
+            access: BindingAccess::ReadOnly.as_raw() as u64,
+            texture_type: TextureType::Type2D.as_raw() as u64,
+            constant_block_alignment: 0,
+        }
+    }
+
+    #[test]
+    fn builds_layout_for_handles_constants_arrays_and_alignment() {
+        let mut textures = desc(DataType::Texture, 1);
+        textures.array_length = 3;
+        let mut constant = desc(DataType::Float4, 10);
+        constant.constant_block_alignment = 32;
+        let layout = build_argument_layout(&[
+            desc(DataType::Pointer, 0),
+            textures,
+            desc(DataType::Sampler, 5),
+            constant,
+            desc(DataType::UInt, 11),
+        ])
+        .expect("valid layout");
+
+        assert_eq!(layout.alignment, 16);
+        assert_eq!(layout.argument(0).unwrap().offset, 0);
+        assert_eq!(layout.argument(0).unwrap().ty, ArgumentType::Buffer);
+        assert_eq!(layout.argument(1).unwrap().offset, 8);
+        assert_eq!(layout.argument(2).unwrap().offset, 16);
+        assert_eq!(layout.argument(3).unwrap().offset, 24);
+        assert_eq!(layout.argument(5).unwrap().offset, 32);
+        assert_eq!(layout.argument(5).unwrap().ty, ArgumentType::Sampler);
+        // Constant block aligned to 32 bytes: next 32-byte boundary after 40 is 64.
+        assert_eq!(layout.argument(10).unwrap().offset, 64);
+        assert_eq!(layout.argument(10).unwrap().ty, ArgumentType::Constant);
+        assert_eq!(layout.argument(11).unwrap().offset, 80);
+        assert_eq!(layout.encoded_length, 96);
+    }
+
+    #[test]
+    fn rejects_empty_invalid_and_unsupported_descriptors() {
+        assert!(build_argument_layout(&[]).is_err());
+
+        for bad_type in [
+            DataType::None,
+            DataType::Struct,
+            DataType::Array,
+            DataType::Tensor,
+            DataType::IndirectCommandBuffer,
+            DataType::RenderPipeline,
+            DataType::ComputePipeline,
+            DataType::VisibleFunctionTable,
+            DataType::IntersectionFunctionTable,
+            DataType::PrimitiveAccelerationStructure,
+            DataType::InstanceAccelerationStructure,
+            DataType::DepthStencilState,
+        ] {
+            let err = build_argument_layout(&[desc(bad_type, 0)])
+                .expect_err(&format!("{bad_type:?} should be rejected"));
+            assert!(!err.is_empty(), "missing reason for {bad_type:?}");
+        }
+
+        let mut invalid_raw = desc(DataType::Float, 0);
+        invalid_raw.data_type = 0xDEAD_BEEF;
+        assert!(build_argument_layout(&[invalid_raw]).is_err());
+
+        // Constant block alignment on non-first constant in a block is rejected.
+        let mut second_aligned = desc(DataType::Float, 1);
+        second_aligned.constant_block_alignment = 16;
+        assert!(build_argument_layout(&[desc(DataType::Float, 0), second_aligned]).is_err());
     }
 }

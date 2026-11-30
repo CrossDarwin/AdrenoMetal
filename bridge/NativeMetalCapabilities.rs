@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT
 //! Metal capability answers from the runtime floor and translator's enabled profile.
-use metal2vulkan::device::OpBits;
+use metal2vulkan::device::{DeviceProfile, FormatUsage, OpBits};
 use metal2vulkan::metal::PixelFormat;
+use metal2vulkan::vk;
 use metal2vulkan_runtime::Device;
 
 pub const PRIVATE_COUNTS: &[&str] = &[
@@ -76,6 +77,31 @@ pub fn mac_family_enabled() -> bool {
 pub fn supports_family(arg: u64, mac_family: bool) -> bool {
     [1001, 1002, 1003, 3001, 3002].contains(&arg)
         || (mac_family && [2001, 2002, 3003].contains(&arg))
+}
+
+/// Every BC1–BC7 Vulkan format Metal exposes for sampling (matches `metal2vulkan::metal::format`).
+pub const BC_SAMPLED_FORMATS: &[vk::Format] = &[
+    vk::Format::BC1_RGBA_UNORM_BLOCK,
+    vk::Format::BC1_RGBA_SRGB_BLOCK,
+    vk::Format::BC2_UNORM_BLOCK,
+    vk::Format::BC2_SRGB_BLOCK,
+    vk::Format::BC3_UNORM_BLOCK,
+    vk::Format::BC3_SRGB_BLOCK,
+    vk::Format::BC4_UNORM_BLOCK,
+    vk::Format::BC4_SNORM_BLOCK,
+    vk::Format::BC5_UNORM_BLOCK,
+    vk::Format::BC5_SNORM_BLOCK,
+    vk::Format::BC6H_SFLOAT_BLOCK,
+    vk::Format::BC6H_UFLOAT_BLOCK,
+    vk::Format::BC7_UNORM_BLOCK,
+    vk::Format::BC7_SRGB_BLOCK,
+];
+
+/// `supportsBCTextureCompression`: true only when the device profile confirms BC1–BC7 sampling.
+pub fn supports_bc_texture_compression(profile: &DeviceProfile) -> bool {
+    BC_SAMPLED_FORMATS
+        .iter()
+        .all(|&format| profile.supports_format(format, FormatUsage::SampledImage))
 }
 
 /// The answers that need no device.
@@ -159,6 +185,7 @@ pub fn answer(device: &Device, selector: &str, arg: u64) -> Result<u64, String> 
         }
         "isDepth24Stencil8PixelFormatSupported" => p.supports_depth24_stencil8 as u64,
         "supports32BitFloatFiltering" => p.supports_32bit_float_filtering as u64,
+        "supportsBCTextureCompression" => supports_bc_texture_compression(profile) as u64,
         "supportsNativeHardwareFP16" => profile
             .enabled()
             .features
@@ -250,6 +277,42 @@ mod tests {
         for unsupported in [1004, 1005, 1009, 5001] {
             assert!(!supports_family(unsupported, true), "family {unsupported} must stay off");
         }
+    }
+
+    #[test]
+    fn bc_texture_compression_requires_all_bc1_through_bc7_sampled_formats() {
+        use metal2vulkan::device::{
+            ApiVersion, Device as TranslatorDevice, DeviceDescription, DevicePolicy,
+            FormatProperties, VkFeature,
+        };
+
+        let make_profile = |formats: &[vk::Format]| {
+            let mut desc = DeviceDescription::new(ApiVersion::V1_3);
+            desc.limits.max_push_constants_size = 128;
+            desc.features.insert(VkFeature::BufferDeviceAddress);
+            desc.features.insert(VkFeature::ShaderInt64);
+            for &fmt in formats {
+                desc.formats.formats.insert(
+                    fmt,
+                    FormatProperties::from_legacy(
+                        vk::FormatFeatureFlags::empty(),
+                        vk::FormatFeatureFlags::SAMPLED_IMAGE,
+                        vk::FormatFeatureFlags::empty(),
+                    ),
+                );
+            }
+            TranslatorDevice::from_queries(desc, DevicePolicy::default())
+                .expect("translator device from queries")
+        };
+
+        let none = make_profile(&[]);
+        assert!(!supports_bc_texture_compression(none.profile()));
+
+        let partial = make_profile(&BC_SAMPLED_FORMATS[..BC_SAMPLED_FORMATS.len() - 1]);
+        assert!(!supports_bc_texture_compression(partial.profile()));
+
+        let full = make_profile(BC_SAMPLED_FORMATS);
+        assert!(supports_bc_texture_compression(full.profile()));
     }
 
     #[test]

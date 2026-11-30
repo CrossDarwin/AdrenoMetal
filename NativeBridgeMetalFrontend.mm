@@ -1629,6 +1629,50 @@ static size_t pvrtcLevelBytes(uint32_t width,uint32_t height,bool twoBit) {
  while(down*4u<height)down<<=1;
  return (size_t)across*down*8;
 }
+static bool asyncPsoEnabled() {
+ const char *value=getenv("METAL2VULKAN_ASYNC_PSO");
+ return value && value[0] && strcmp(value,"0")!=0;
+}
+static dispatch_queue_t asyncPsoFeederQueue() {
+ static dispatch_queue_t queue=dispatch_queue_create(
+  "com.unixnu.adrenometal.async-pso.feeder",
+  dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL,QOS_CLASS_USER_INITIATED,0));
+ return queue;
+}
+static dispatch_queue_t asyncPsoWorkerQueue() {
+ static dispatch_queue_t queue=dispatch_queue_create(
+  "com.unixnu.adrenometal.async-pso.worker",
+  dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_CONCURRENT,QOS_CLASS_USER_INITIATED,0));
+ return queue;
+}
+static dispatch_semaphore_t asyncPsoSlots() {
+ static dispatch_semaphore_t slots=dispatch_semaphore_create(2);
+ return slots;
+}
+// Bounds concurrent pipeline builds to <=2 on a USER_INITIATED concurrent queue and releases the
+// slot before invoking the completion handler so nested async PSO waits cannot deadlock.
+static void runAsyncPso(void (^build)(void),void (^deliver)(void)) {
+ void (^buildCopy)(void)=[build copy];
+ void (^deliverCopy)(void)=[deliver copy];
+ dispatch_async(asyncPsoFeederQueue(),^{
+  dispatch_semaphore_wait(asyncPsoSlots(),DISPATCH_TIME_FOREVER);
+  dispatch_async(asyncPsoWorkerQueue(),^{
+   @autoreleasepool {
+    @try {
+     buildCopy();
+    } @finally {
+     dispatch_semaphore_signal(asyncPsoSlots());
+    }
+    deliverCopy();
+   }
+  });
+ });
+}
+template<typename T>
+static T *snapshotDescriptor(T *d) {
+ if(!d)return nil;
+ return [d respondsToSelector:@selector(copyWithZone:)]?(T *)[d copy]:d;
+}
 // All clients use one sample by default. The override also allows host qualification.
 static bool singleSample() {
  static const bool enabled=[] {
@@ -1643,6 +1687,13 @@ static bool honestSamplesEnabled() {
   return value && strcmp(value,"0")!=0;
  }();
  return enabled;
+}
+static bool capsStrictEnabled() {
+ const char *value=getenv("METAL2VULKAN_CAPS_STRICT");
+ return value && value[0] && strcmp(value,"0")!=0;
+}
+static bool enforceSingleSampleCaps() {
+ return singleSample() && (honestSamplesEnabled() || capsStrictEnabled());
 }
 static bool waitSchedSurfaceEnabled() {
  static const bool enabled=[] {
@@ -2356,6 +2407,13 @@ static NBFunction *ciKernelFunction(NBLibrary *library,NSString *name) {
  if(buffer && ![(id)buffer isKindOfClass:[NBBuffer class]]){NBLOG(@"native-metal: foreign argument buffer");return;}
  if(!nmb_argument_encoder_set_argument_buffer(_handle,[(NBBuffer *)buffer handle],offset))
   NBLOG(@"native-metal: setArgumentBuffer: %@",lastError());
+}
+- (void)setArgumentBuffer:(id<MTLBuffer>)buffer startOffset:(NSUInteger)startOffset arrayElement:(NSUInteger)arrayElement {
+ const NSUInteger stride=self.encodedLength;
+ if(arrayElement && stride && arrayElement>NSUIntegerMax/stride){NBLOG(@"native-metal: setArgumentBuffer: arrayElement overflow");return;}
+ const NSUInteger elementOffset=arrayElement*stride;
+ if(startOffset>NSUIntegerMax-elementOffset){NBLOG(@"native-metal: setArgumentBuffer: offset overflow");return;}
+ [self setArgumentBuffer:buffer offset:startOffset+elementOffset];
 }
 - (void)setBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index {
  if(buffer && ![(id)buffer isKindOfClass:[NBBuffer class]]){NBLOG(@"native-metal: foreign buffer argument");return;}
@@ -6447,7 +6505,7 @@ static bool linkedHandles(NSArray<id<MTLFunction>> *functions,std::vector<NmbFun
 
 // A refused pipeline's function again with every constant it declares and was not given set to zero (nil: not the reason, or no
 // library). Counted in gZeroRest.
-static unsigned gZeroRest;
+static std::atomic<unsigned> gZeroRest{0};
 static NBFunction *zeroRestFunction(NBFunction *f) {
  NSString *why=lastError();
  if(!f.library || ![why containsString:@"FunctionConstant"])return nil;
@@ -6994,18 +7052,49 @@ static void reportUnreadableLibrary(NSString *path) {
 // iPadOS 27's QuartzCore builds its backdrop compute pipelines (Liquid Glass luma, backdrop capture) with this short form: unanswered, the
 // render server got nil and aborted with "Metal failed to build compute pipeline" on the first backdrop (a respring).
 - (void)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)d completionHandler:(void (^)(id<MTLComputePipelineState>,NSError *))handler {
- NSError *error=nil;
- id<MTLComputePipelineState> state=[(id<MTLDevice>)self newComputePipelineStateWithDescriptor:d options:MTLPipelineOptionNone reflection:nil error:&error];
- if(handler)handler(state,error);
+ if(!asyncPsoEnabled()) {
+  NSError *error=nil;
+  id<MTLComputePipelineState> state=[(id<MTLDevice>)self newComputePipelineStateWithDescriptor:d options:MTLPipelineOptionNone reflection:nil error:&error];
+  if(handler)handler(state,error);
+  return;
+ }
+ MTLComputePipelineDescriptor *snapshot=snapshotDescriptor(d);
+ void (^handlerCopy)(id<MTLComputePipelineState>,NSError *)=[handler copy];
+ __block id<MTLComputePipelineState> state=nil;
+ __block NSError *error=nil;
+ runAsyncPso(^{
+  NSError *builtError=nil;
+  state=[(id<MTLDevice>)self newComputePipelineStateWithDescriptor:snapshot options:MTLPipelineOptionNone reflection:nil error:&builtError];
+  error=builtError;
+ },^{
+  if(handlerCopy)handlerCopy(state,error);
+ });
 }
 - (id<MTLComputePipelineState>)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)d error:(NSError **)error {
  return [(id<MTLDevice>)self newComputePipelineStateWithDescriptor:d options:MTLPipelineOptionNone reflection:nil error:error];
 }
 - (void)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)d options:(MTLPipelineOption)options
                             completionHandler:(MTLNewComputePipelineStateWithReflectionCompletionHandler)handler {
- NSError *error=nil;MTLComputePipelineReflection *reflection=nil;
- id<MTLComputePipelineState> state=[(id<MTLDevice>)self newComputePipelineStateWithDescriptor:d options:options reflection:&reflection error:&error];
- handler(state,reflection,error);
+ if(!asyncPsoEnabled()) {
+  NSError *error=nil;MTLComputePipelineReflection *reflection=nil;
+  id<MTLComputePipelineState> state=[(id<MTLDevice>)self newComputePipelineStateWithDescriptor:d options:options reflection:&reflection error:&error];
+  if(handler)handler(state,reflection,error);
+  return;
+ }
+ MTLComputePipelineDescriptor *snapshot=snapshotDescriptor(d);
+ MTLNewComputePipelineStateWithReflectionCompletionHandler handlerCopy=[handler copy];
+ __block id<MTLComputePipelineState> state=nil;
+ __block MTLComputePipelineReflection *reflection=nil;
+ __block NSError *error=nil;
+ runAsyncPso(^{
+  MTLComputePipelineReflection *builtReflection=nil;
+  NSError *builtError=nil;
+  state=[(id<MTLDevice>)self newComputePipelineStateWithDescriptor:snapshot options:options reflection:&builtReflection error:&builtError];
+  reflection=builtReflection;
+  error=builtError;
+ },^{
+  if(handlerCopy)handlerCopy(state,reflection,error);
+ });
 }
 - (id<MTLRenderPipelineState>)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)d error:(NSError **)error {
  return [(id<MTLDevice>)self newRenderPipelineStateWithDescriptor:d options:MTLPipelineOptionNone reflection:nil error:error];
@@ -7030,10 +7119,13 @@ static void reportUnreadableLibrary(NSString *path) {
  // the vertex and fragment shader hashes of the last program this thread built; the pass records of the frame trace name a pass's
  // heaviest fragment shader by the same hash). One line per fragment hash, at most 512.
  if(handle && diagOn()) {
-  static void (*lastProgram)(uint32_t *,uint32_t *)=nullptr;static std::atomic<bool> looked{false};
-  if(!looked.load() && !gLoaderPath.empty()) {
-   if(void *turnip=dlopen(gLoaderPath.c_str(),RTLD_NOW|RTLD_NOLOAD)){lastProgram=(void (*)(uint32_t *,uint32_t *))dlsym(turnip,"tu_darwin_last_program");looked.store(true);}
-  }
+  static void (*lastProgram)(uint32_t *,uint32_t *)=nullptr;static std::once_flag looked;
+  std::call_once(looked,[]{
+   if(!gLoaderPath.empty()) {
+    if(void *turnip=dlopen(gLoaderPath.c_str(),RTLD_NOW|RTLD_NOLOAD))
+     lastProgram=(void (*)(uint32_t *,uint32_t *))dlsym(turnip,"tu_darwin_last_program");
+   }
+  });
   uint32_t vs=0,fs=0;
   if(lastProgram)lastProgram(&vs,&fs);
   if(fs) {
@@ -7112,29 +7204,108 @@ static void reportUnreadableLibrary(NSString *path) {
 }
 - (void)newRenderPipelineStateWithTileDescriptor:(MTLTileRenderPipelineDescriptor *)d options:(MTLPipelineOption)options
                                completionHandler:(MTLNewRenderPipelineStateWithReflectionCompletionHandler)handler {
- NSError *error=nil;MTLRenderPipelineReflection *reflection=nil;
- id<MTLRenderPipelineState> state=[(id<MTLDevice>)self newRenderPipelineStateWithTileDescriptor:d options:options reflection:&reflection error:&error];
- handler(state,reflection,error);
+ if(!asyncPsoEnabled()) {
+  NSError *error=nil;MTLRenderPipelineReflection *reflection=nil;
+  id<MTLRenderPipelineState> state=[(id<MTLDevice>)self newRenderPipelineStateWithTileDescriptor:d options:options reflection:&reflection error:&error];
+  if(handler)handler(state,reflection,error);
+  return;
+ }
+ MTLTileRenderPipelineDescriptor *snapshot=snapshotDescriptor(d);
+ MTLNewRenderPipelineStateWithReflectionCompletionHandler handlerCopy=[handler copy];
+ __block id<MTLRenderPipelineState> state=nil;
+ __block MTLRenderPipelineReflection *reflection=nil;
+ __block NSError *error=nil;
+ runAsyncPso(^{
+  MTLRenderPipelineReflection *builtReflection=nil;
+  NSError *builtError=nil;
+  state=[(id<MTLDevice>)self newRenderPipelineStateWithTileDescriptor:snapshot options:options reflection:&builtReflection error:&builtError];
+  reflection=builtReflection;
+  error=builtError;
+ },^{
+  if(handlerCopy)handlerCopy(state,reflection,error);
+ });
 }
 - (void)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)d completionHandler:(MTLNewRenderPipelineStateCompletionHandler)handler {
- NSError *error=nil;id<MTLRenderPipelineState> state=[(id<MTLDevice>)self newRenderPipelineStateWithDescriptor:d error:&error];
- handler(state,error);
+ if(!asyncPsoEnabled()) {
+  NSError *error=nil;id<MTLRenderPipelineState> state=[(id<MTLDevice>)self newRenderPipelineStateWithDescriptor:d error:&error];
+  if(handler)handler(state,error);
+  return;
+ }
+ MTLRenderPipelineDescriptor *snapshot=snapshotDescriptor(d);
+ MTLNewRenderPipelineStateCompletionHandler handlerCopy=[handler copy];
+ __block id<MTLRenderPipelineState> state=nil;
+ __block NSError *error=nil;
+ runAsyncPso(^{
+  NSError *builtError=nil;
+  state=[(id<MTLDevice>)self newRenderPipelineStateWithDescriptor:snapshot error:&builtError];
+  error=builtError;
+ },^{
+  if(handlerCopy)handlerCopy(state,error);
+ });
 }
 - (void)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)d options:(MTLPipelineOption)options
                            completionHandler:(MTLNewRenderPipelineStateWithReflectionCompletionHandler)handler {
- NSError *error=nil;MTLRenderPipelineReflection *reflection=nil;
- id<MTLRenderPipelineState> state=[(id<MTLDevice>)self newRenderPipelineStateWithDescriptor:d options:options reflection:&reflection error:&error];
- handler(state,reflection,error);
+ if(!asyncPsoEnabled()) {
+  NSError *error=nil;MTLRenderPipelineReflection *reflection=nil;
+  id<MTLRenderPipelineState> state=[(id<MTLDevice>)self newRenderPipelineStateWithDescriptor:d options:options reflection:&reflection error:&error];
+  if(handler)handler(state,reflection,error);
+  return;
+ }
+ MTLRenderPipelineDescriptor *snapshot=snapshotDescriptor(d);
+ MTLNewRenderPipelineStateWithReflectionCompletionHandler handlerCopy=[handler copy];
+ __block id<MTLRenderPipelineState> state=nil;
+ __block MTLRenderPipelineReflection *reflection=nil;
+ __block NSError *error=nil;
+ runAsyncPso(^{
+  MTLRenderPipelineReflection *builtReflection=nil;
+  NSError *builtError=nil;
+  state=[(id<MTLDevice>)self newRenderPipelineStateWithDescriptor:snapshot options:options reflection:&builtReflection error:&builtError];
+  reflection=builtReflection;
+  error=builtError;
+ },^{
+  if(handlerCopy)handlerCopy(state,reflection,error);
+ });
 }
 - (void)newComputePipelineStateWithFunction:(id<MTLFunction>)function completionHandler:(MTLNewComputePipelineStateCompletionHandler)handler {
- NSError *error=nil;id<MTLComputePipelineState> state=[(id<MTLDevice>)self newComputePipelineStateWithFunction:function error:&error];
- handler(state,error);
+ if(!asyncPsoEnabled()) {
+  NSError *error=nil;id<MTLComputePipelineState> state=[(id<MTLDevice>)self newComputePipelineStateWithFunction:function error:&error];
+  if(handler)handler(state,error);
+  return;
+ }
+ id<MTLFunction> keptFunction=function;
+ MTLNewComputePipelineStateCompletionHandler handlerCopy=[handler copy];
+ __block id<MTLComputePipelineState> state=nil;
+ __block NSError *error=nil;
+ runAsyncPso(^{
+  NSError *builtError=nil;
+  state=[(id<MTLDevice>)self newComputePipelineStateWithFunction:keptFunction error:&builtError];
+  error=builtError;
+ },^{
+  if(handlerCopy)handlerCopy(state,error);
+ });
 }
 - (void)newComputePipelineStateWithFunction:(id<MTLFunction>)function options:(MTLPipelineOption)options
                           completionHandler:(MTLNewComputePipelineStateWithReflectionCompletionHandler)handler {
- NSError *error=nil;MTLComputePipelineReflection *reflection=nil;
- id<MTLComputePipelineState> state=[(id<MTLDevice>)self newComputePipelineStateWithFunction:function options:options reflection:&reflection error:&error];
- handler(state,reflection,error);
+ if(!asyncPsoEnabled()) {
+  NSError *error=nil;MTLComputePipelineReflection *reflection=nil;
+  id<MTLComputePipelineState> state=[(id<MTLDevice>)self newComputePipelineStateWithFunction:function options:options reflection:&reflection error:&error];
+  if(handler)handler(state,reflection,error);
+  return;
+ }
+ id<MTLFunction> keptFunction=function;
+ MTLNewComputePipelineStateWithReflectionCompletionHandler handlerCopy=[handler copy];
+ __block id<MTLComputePipelineState> state=nil;
+ __block MTLComputePipelineReflection *reflection=nil;
+ __block NSError *error=nil;
+ runAsyncPso(^{
+  MTLComputePipelineReflection *builtReflection=nil;
+  NSError *builtError=nil;
+  state=[(id<MTLDevice>)self newComputePipelineStateWithFunction:keptFunction options:options reflection:&builtReflection error:&builtError];
+  reflection=builtReflection;
+  error=builtError;
+ },^{
+  if(handlerCopy)handlerCopy(state,reflection,error);
+ });
 }
 // SPI: a precompiled pipeline library (RenderBox.framework/default.pipelinelib) holds Apple GPU binaries. None is opened; the caller logs the
 // error and builds its pipelines from the shader library instead (RB::Device::render_pipeline_state).
@@ -7152,6 +7323,29 @@ static void reportUnreadableLibrary(NSString *path) {
  const uint64_t row=nmb_device_linear_bytes_per_row(gDevice,d.pixelFormat,d.width);
  if(!row)NBLOG(@"native-metal: requiredLinearTextureBytesPerRow: %@",lastError());
  return row;
+}
+- (id<MTLArgumentEncoder>)newArgumentEncoderWithArguments:(NSArray<MTLArgumentDescriptor *> *)arguments {
+ if(!arguments || !arguments.count) {
+  NBLOG(@"native-metal: argument encoder refused: empty arguments array");
+  return nil;
+ }
+ std::vector<NmbArgumentDescriptor> descriptors;
+ descriptors.reserve(arguments.count);
+ for(NSUInteger i=0;i<arguments.count;++i) {
+  id entry=arguments[i];
+  if(![entry isKindOfClass:[MTLArgumentDescriptor class]]) {
+   NBLOG(@"native-metal: argument encoder refused: arguments[%lu] is not an MTLArgumentDescriptor",(unsigned long)i);
+   return nil;
+  }
+  MTLArgumentDescriptor *d=(MTLArgumentDescriptor *)entry;
+  descriptors.push_back({(uint64_t)d.dataType,(uint64_t)d.index,(uint64_t)d.arrayLength,
+                         (uint64_t)d.access,(uint64_t)d.textureType,(uint64_t)d.constantBlockAlignment});
+ }
+ NmbArgumentEncoder *handle=nmb_device_new_argument_encoder(gDevice,descriptors.data(),descriptors.size());
+ if(!handle){NBLOG(@"native-metal: argument encoder refused: %@",lastError());return nil;}
+ NBArgumentEncoder *encoder=[NBArgumentEncoder new];
+ encoder.handle=handle;
+ return (id<MTLArgumentEncoder>)encoder;
 }
 - (id<MTLSamplerState>)newSamplerStateWithDescriptor:(MTLSamplerDescriptor *)d {
  NmbSamplerDescriptor s={(uint64_t)d.minFilter,(uint64_t)d.magFilter,(uint64_t)d.mipFilter,(uint64_t)d.sAddressMode,(uint64_t)d.tAddressMode,(uint64_t)d.rAddressMode,
@@ -7208,8 +7402,13 @@ static BOOL familyForCaller(id self,SEL _cmd,NSUInteger family) {
 }
 static BOOL (*gSampleCountAnswer)(id,SEL,NSUInteger);
 static BOOL sampleCountAnswer(id self,SEL _cmd,NSUInteger count) {
- if(singleSample() && honestSamplesEnabled())return count==1;
+ if(enforceSingleSampleCaps())return count==1;
  return gSampleCountAnswer(self,_cmd,count);
+}
+static BOOL (*gMultisampleArrayAnswer)(id,SEL);
+static BOOL multisampleArrayAnswer(id self,SEL _cmd) {
+ if(enforceSingleSampleCaps())return NO;
+ return gMultisampleArrayAnswer(self,_cmd);
 }
 // The base class keeps its limits in one plain structure inside the device object ([device limits] returns its address) and its own getters
 // read their fields from it. This device answers the getters itself, but macOS's IconRendering reads the 2D texture bounds from the structure:
@@ -7295,6 +7494,10 @@ static void installAnswers(Class cls) {
  if(Method sampleCount=class_getInstanceMethod(cls,@selector(supportsTextureSampleCount:))) {
   gSampleCountAnswer=(BOOL (*)(id,SEL,NSUInteger))method_getImplementation(sampleCount);
   method_setImplementation(sampleCount,(IMP)sampleCountAnswer);
+ }
+ if(Method msaaArray=class_getInstanceMethod(cls,sel_registerName("supportsTexture2DMultisampleArray"))) {
+  gMultisampleArrayAnswer=(BOOL (*)(id,SEL))method_getImplementation(msaaArray);
+  method_setImplementation(msaaArray,(IMP)multisampleArrayAnswer);
  }
 }
 
@@ -7513,7 +7716,7 @@ extern "C" id native_bridge_metal_open(const char *loader,const char *cache,uint
    {"NBDepthStencil","MTLDepthStencilState"},{"NBEvent","MTLEvent"},{"NBSharedEvent","MTLSharedEvent"},{"NBFence","MTLFence"},
    {"NBQueue","MTLCommandQueue"},{"NBCommandBuffer","MTLCommandBuffer"},{"NBEncoder","MTLCommandEncoder"},
    {"NBComputeEncoder","MTLComputeCommandEncoder"},{"NBRenderEncoder","MTLRenderCommandEncoder"},{"NBBlitEncoder","MTLBlitCommandEncoder"},
-   {"NBHeap","MTLHeap"},{"NBBinaryArchive","MTLBinaryArchive"}};
+   {"NBHeap","MTLHeap"},{"NBBinaryArchive","MTLBinaryArchive"},{"NBArgumentEncoder","MTLArgumentEncoder"}};
   for(const auto &c:conformances){Class k=objc_getClass(c[0]);Protocol *pr=objc_getProtocol(c[1]);if(k&&pr)class_addProtocol(k,pr);}}
  objc_registerClassPair(cls);
  gDeviceObject=[cls new];
