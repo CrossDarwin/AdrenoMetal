@@ -499,6 +499,12 @@ static id deviceForPort(unsigned port) {
         } else {
             unsetenv("TU_DARWIN_IMPORT_REUSE");
         }
+#if TARGET_OS_OSX
+        if (!strcmp(getprogname(), "ShaderCacheWorker") && bootArgSet("tu-prime-raw=1"))
+            setenv("TU_DARWIN_PRIME_ARCHIVE", "1", 1);
+        else
+            unsetenv("TU_DARWIN_PRIME_ARCHIVE");
+#endif
         if (bootArgSet("tu-lazy-cache=1")) setenv("TU_DARWIN_LAZY_CACHE", "1", 1);
         else unsetenv("TU_DARWIN_LAZY_CACHE");
         if (bootArgSet("m2v-pressure-poll=1")) setenv("METAL2VULKAN_PRESSURE_POLL", "1", 1);
