@@ -242,16 +242,17 @@ impl Registry {
             if !metadata.is_dir() { continue; }
             let Ok(modified)=metadata.modified() else { continue; };
             if seen.get(&directory)==Some(&modified) { continue; }
-            seen.insert(directory.clone(),modified);
-            self.published(&directory);
-            for entry in std::fs::read_dir(directory).into_iter().flatten().flatten() {
-                if entry.file_type().is_ok_and(|kind| kind.is_file()) && !entry.file_name().to_string_lossy().starts_with('.') { self.published(&entry.path()); }
+            if publish_permissions(&self.cache_root, &directory).is_err() { continue; }
+            let Ok(entries) = std::fs::read_dir(&directory) else { continue; };
+            for entry in entries.flatten() {
+                use std::os::unix::fs::PermissionsExt;
+                if entry.file_name().to_string_lossy().starts_with('.') { continue; }
+                // DirEntry::metadata does not follow links. Any repair reopens the path without following links.
+                if entry.metadata().is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o7777 != 0o644) {
+                    let _ = publish_permissions(&self.cache_root, &entry.path());
+                }
             }
-        }
-    }
-    fn published(&self, path: &Path) {
-        if self.shared_writer {
-            let _ = publish_permissions(&self.cache_root, path);
+            seen.insert(directory, modified);
         }
     }
 
@@ -630,6 +631,39 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
     #[test]
+    fn cache_publication_after_rename_keeps_readable_entries_untouched() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+        let base = std::env::temp_dir().join(format!("nmb-republish-{}-{}", std::process::id(), rt::host_time()));
+        let root = base.join("cache");
+        let directory = root.join("g1/translations");
+        std::fs::create_dir_all(&directory).unwrap();
+        let existing = directory.join("existing");
+        let replacement = directory.join("replacement");
+        let private = base.join("private");
+        let tmp = directory.join(".pending");
+        for path in [&existing, &private, &tmp] {
+            std::fs::write(path, b"data").unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        symlink(&private, directory.join("link")).unwrap();
+        let registry = Registry::new(root);
+        let mut seen = BTreeMap::new();
+        registry.publish_changed(&mut seen);
+        let original = std::fs::metadata(&existing).unwrap();
+        assert_eq!(original.mode() & 0o7777, 0o644);
+        assert_eq!(std::fs::metadata(&tmp).unwrap().mode() & 0o7777, 0o600);
+        std::fs::rename(&tmp, &replacement).unwrap();
+        // Force a rescan even on hosts with coarse directory timestamps.
+        seen.remove(&directory);
+        registry.publish_changed(&mut seen);
+        let current = std::fs::metadata(&existing).unwrap();
+        assert_eq!((current.ctime(), current.ctime_nsec()), (original.ctime(), original.ctime_nsec()));
+        assert_eq!(std::fs::metadata(&replacement).unwrap().mode() & 0o7777, 0o644);
+        assert_eq!(std::fs::metadata(&private).unwrap().mode() & 0o7777, 0o600);
+        drop(registry);
+        std::fs::remove_dir_all(base).unwrap();
+    }
+    #[test]
     fn archive_roundtrip_checks_profile_versions_digest_and_bounds() {
         let mut files = Files::default();
         files.members.insert((0, [3; 32]));
@@ -673,7 +707,11 @@ fn publish_permissions(root: &Path, path: &Path) -> Result<(), String> {
     }
     // SAFETY: the fresh descriptor is transferred once to OwnedFd.
     let mut directory = unsafe { OwnedFd::from_raw_fd(root_fd) };
-    if unsafe { libc::fchmod(directory.as_raw_fd(), 0o755) } != 0 {
+    let mut info: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(directory.as_raw_fd(), &mut info) } != 0 {
+        return Err("cannot stat cache publication root".into());
+    }
+    if info.st_mode & 0o7777 != 0o755 && unsafe { libc::fchmod(directory.as_raw_fd(), 0o755) } != 0 {
         return Err("cannot publish cache root permissions".into());
     }
     let parts = relative.components().collect::<Vec<_>>();
@@ -709,7 +747,7 @@ fn publish_permissions(root: &Path, path: &Path) -> Result<(), String> {
         } else {
             return Err("cache publication entry is not a directory or regular file".into());
         };
-        if unsafe { libc::fchmod(opened.as_raw_fd(), mode) } != 0 {
+        if info.st_mode & 0o7777 != mode && unsafe { libc::fchmod(opened.as_raw_fd(), mode) } != 0 {
             return Err("cannot publish cache entry permissions".into());
         }
         directory = opened;
