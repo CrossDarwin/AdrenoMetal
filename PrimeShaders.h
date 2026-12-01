@@ -460,6 +460,30 @@ static bool buildPrimeRender(id<MTLDevice> device, MTLRenderPipelineDescriptor *
     return false;
 }
 
+#if TARGET_OS_OSX
+// The VFX clients reference this visible fragment function across metallibs.
+static bool needsSystemTreatment(MTLRenderPipelineDescriptor *descriptor, NSError *error) {
+    return [descriptor.fragmentFunction.name hasPrefix:@"vfx_custom_shader_"] &&
+           [missingLinkedFunction(error.localizedDescription) isEqualToString:@"vfx::api::applySystemTreatments"];
+}
+static bool linkSystemTreatment(id<MTLDevice> device, MTLRenderPipelineDescriptor *descriptor,
+                                id<MTLLibrary> *provider, NSError **error) {
+    if (!*provider) {
+        NSURL *url = [NSURL fileURLWithPath:@"/System/Library/PrivateFrameworks/VFX.framework/Versions/A/Resources/default.metallib"];
+        NSError *openError = nil;
+        *provider = [device newLibraryWithURL:url error:&openError];
+        if (!*provider && openError) *error = openError;
+    }
+    if (!*provider) return false;
+    id<MTLFunction> treatment = [*provider newFunctionWithName:@"vfx::api::applySystemTreatments"];
+    if (!treatment || treatment.functionType != MTLFunctionTypeVisible) return false;
+    MTLLinkedFunctions *functions = [MTLLinkedFunctions linkedFunctions];
+    functions.functions = @[treatment];
+    descriptor.fragmentLinkedFunctions = functions;
+    return buildPrimeRender(device, descriptor, MTLPixelFormatBGRA8Unorm, error);
+}
+#endif
+
 // Canonical packed inputs follow the function's reflected scalar type and lane count.
 static MTLVertexDescriptor *vertexInputs(id<MTLFunction> function) {
     MTLVertexDescriptor *descriptor = [MTLVertexDescriptor vertexDescriptor];
@@ -499,7 +523,7 @@ static std::string library(id<MTLDevice> device, const std::string &path, const 
                            const std::string &functionsPath, const std::set<std::string> &functionsDone,
                            const std::string &refusedPath, const std::set<std::string> &refusedDone,
                            const std::string &build, const std::string &revision,
-                           bool &complete, bool &loaded, Checkpoints *checkpoints) {
+                           bool &complete, bool &loaded, Checkpoints *checkpoints, const std::string &logPath) {
     complete = false;
     unsigned kernels = 0, renders = 0, made = 0, refused = 0, skipped = 0, zeroed = 0, linkedMade = 0, halfMade = 0;
     const unsigned earlierRefusals = native_prime_functions_refused;
@@ -518,6 +542,9 @@ static std::string library(id<MTLDevice> device, const std::string &path, const 
         loaded = true;
         NSArray<NSString *> *names = lib.functionNames;
         NSArray<NSString *> *entries = [lib respondsToSelector:@selector(nb_primeFunctionNames)] ? [(NSObject *)lib nb_primeFunctionNames] : names;
+#if TARGET_OS_OSX
+        id<MTLLibrary> treatmentProvider = nil;
+#endif
         for (NSString *name in entries) {
             @autoreleasepool {
                 if (stopping()) break;
@@ -581,6 +608,13 @@ static std::string library(id<MTLDevice> device, const std::string &path, const 
                             }
                         }
                         ok = buildPrimeRender(device, d, MTLPixelFormatBGRA8Unorm, &error);
+#if TARGET_OS_OSX
+                        bool linkedTreatment = false;
+                        if (!ok && needsSystemTreatment(d, error)) {
+                            ok = linkSystemTreatment(device, d, &treatmentProvider, &error);
+                            linkedTreatment = ok;
+                        }
+#endif
                         if (!ok && [error.localizedDescription containsString:@"RasterizedVoidVertex"]) {
                             d.rasterizationEnabled = NO;
                             ok = buildPrimeRender(device, d, MTLPixelFormatBGRA8Unorm, &error);
@@ -596,6 +630,14 @@ static std::string library(id<MTLDevice> device, const std::string &path, const 
                             if (buildPrimeRender(device, d, MTLPixelFormatRGBA16Float, &half)) ++halfMade;
                             else {ok = false; error = half;}
                         }
+#if TARGET_OS_OSX
+                        if (ok && linkedTreatment) {
+                            ++linkedMade;
+                            appendLine(logPath, "prime-linked-render " + doneKey);
+                        }
+#else
+                        (void)logPath;
+#endif
                     }
                 } @catch (NSException *exception) {
                     ok = false;
@@ -769,7 +811,7 @@ static void run(id<MTLDevice> device, std::string root, unsigned delaySeconds, c
         const auto earlierRefusals = native_prime_functions_refused, earlierSkips = native_prime_functions_skipped;
         bool complete = false, loaded = false;
         appendLine(logPath, library(device, path, current, bad, functionsPath, functionsDone, refusedPath, refusedDone,
-                                   build, versionedFunctions ? revision : "", complete, loaded, checkpoints));
+                                   build, versionedFunctions ? revision : "", complete, loaded, checkpoints, logPath));
         if (stopping()) break;
         native_prime_libraries_primed = native_prime_libraries_primed + 1;
         if (complete) {
