@@ -489,7 +489,8 @@ static id deviceForPort(unsigned port) {
         else unsetenv("METAL2VULKAN_BLOCK_REUSE");
         if (bootArgSet("m2v-upload-ring=1")) setenv("METAL2VULKAN_UPLOAD_RING", "1", 1);
         else unsetenv("METAL2VULKAN_UPLOAD_RING");
-        const bool isCompEarly = getprogname() && (!strcmp(getprogname(), "WindowServer") || !strcmp(getprogname(), "backboardd"));
+        const char *progEarly = getprogname();
+        const bool isCompEarly = progEarly && (!strcmp(progEarly, "WindowServer") || !strcmp(progEarly, "backboardd"));
         if (bootArgSet("m2v-import-reuse=1")) {
             setenv("TU_DARWIN_IMPORT_REUSE", "1", 1);
             setenv("TU_DARWIN_IMPORT_CACHE_MAX_MB", isCompEarly ? "48" : "16", 1);
@@ -498,9 +499,13 @@ static id deviceForPort(unsigned port) {
             setenv("TU_DARWIN_IMPORT_CACHE_IDLE_S", "2", 1);
         } else {
             unsetenv("TU_DARWIN_IMPORT_REUSE");
+            unsetenv("TU_DARWIN_IMPORT_CACHE_MAX_MB");
+            unsetenv("TU_DARWIN_IMPORT_CACHE_MAX_BO_MB");
+            unsetenv("TU_DARWIN_IMPORT_CACHE_MAX_ENTRIES");
+            unsetenv("TU_DARWIN_IMPORT_CACHE_IDLE_S");
         }
 #if TARGET_OS_OSX
-        if (!strcmp(getprogname(), "ShaderCacheWorker") && bootArgSet("tu-prime-raw=1"))
+        if (progEarly && !strcmp(progEarly, "ShaderCacheWorker") && bootArgSet("tu-prime-raw=1"))
             setenv("TU_DARWIN_PRIME_ARCHIVE", "1", 1);
         else
             unsetenv("TU_DARWIN_PRIME_ARCHIVE");
