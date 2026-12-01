@@ -32,16 +32,6 @@ static void saveState(NSString *state, const std::string &library = {}, const st
     [value writeToFile:SCPath(@"shader-cache.plist") atomically:YES];
 }
 
-static void startState() {
-    NSDictionary *saved = [NSDictionary dictionaryWithContentsOfFile:SCPath(@"shader-cache.plist")];
-    if (![saved[@"build"] isEqual:SCInstalledBuild()]) {saveState(@"running"); return;}
-    NSMutableDictionary *state = saved.mutableCopy;
-    state[@"state"] = @"running";
-    state[@"updated"] = NSDate.date;
-    state[@"error"] = @"";
-    [state writeToFile:SCPath(@"shader-cache.plist") atomically:YES];
-}
-
 int main(int argc, const char **argv) {
     @autoreleasepool {
         if (argc != 2 || (strcmp(argv[1], "--run") && strcmp(argv[1], "--stop"))) return 64;
@@ -56,6 +46,8 @@ int main(int argc, const char **argv) {
         freopen("/dev/null", "w", stdout);
         freopen(SCPath(@"shader-cache-worker.log").fileSystemRepresentation, "a", stderr);
         unlink(SCPath(@"shader-cache.stop").fileSystemRepresentation);
+        // The inventory will restore only checkpoints matching this build and library revision.
+        saveState(@"running");
         signal(SIGTERM, interruptWorker);
         signal(SIGINT, interruptWorker);
         SCCompilationActivity activity;
@@ -66,7 +58,6 @@ int main(int argc, const char **argv) {
             return 71;
         }
         fprintf(stderr, "Shader Cache - preventing display and idle system sleep\n");
-        startState();
         setpriority(PRIO_PROCESS, 0, 10);
         setenv("NATIVE_METAL_PRIMER", "1", 1);
         id<MTLDevice> device = MTLCreateSystemDefaultDevice();
