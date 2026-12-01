@@ -77,7 +77,10 @@ int main(int argc, const char **argv) {
             return 69;
         }
         prime::cancelled = [] {return interrupted || access(SCPath(@"shader-cache.stop").fileSystemRepresentation, F_OK) == 0;};
-        prime::progress = [](const std::string &library, const std::string &function) {
+        prime::progress = [lastUpdate = uint64_t{0}](const std::string &library, const std::string &function) mutable {
+            const uint64_t now = prime::nowMs();
+            if (!function.empty() && lastUpdate && now - lastUpdate < 250) return;
+            lastUpdate = now;
             saveState(prime::stopping() ? @"stopping" : @"running", library, function);
         };
         const char *primeList = access("/System/Library/Extensions/NativeAdrenoMetal.primelist", R_OK) == 0

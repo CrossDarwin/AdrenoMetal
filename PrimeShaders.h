@@ -123,6 +123,24 @@ static bool saveCheckpoints(const std::string &path, const std::vector<std::stri
     return false;
 }
 #endif
+static std::string libraryRevision(const struct stat &st, bool versionedFunctions) {
+    auto revision = "\t" + std::to_string(st.st_size) + "\t" + std::to_string(st.st_mtimespec.tv_sec);
+    if (versionedFunctions) revision += "." + std::to_string(st.st_mtimespec.tv_nsec);
+    return revision;
+}
+
+static bool functionMatchesInventory(const std::string &key, const std::string &suffix,
+                                     const std::set<std::string> &eligiblePaths, bool versionedFunctions) {
+    if (key.size() <= suffix.size()) return false;
+    const size_t end = key.size() - suffix.size();
+    if (key.compare(end, suffix.size(), suffix)) return false;
+    const size_t pathEnd = key.find('\t');
+    if (pathEnd == std::string::npos || pathEnd >= end) return false;
+    const size_t nameEnd = key.find('\t', pathEnd + 1);
+    if (nameEnd > end || nameEnd == pathEnd + 1) return false;
+    return eligiblePaths.count(key.substr(0, pathEnd) + (versionedFunctions ? key.substr(nameEnd, end - nameEnd) : ""));
+}
+
 static uint64_t nowMs() {return clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000000;}
 
 static std::string bootSession() {
@@ -320,19 +338,28 @@ static std::string buildId() {
     return std::string(nmb_runtime_build()) + "-" + imageUuid("/libvulkan_freedreno.dylib");
 }
 
+// Compute pipeline errors may wrap the translator error in another quoted string.
+static NSString *missingLinkedFunction(NSString *why) {
+    if (!why.length) return nil;
+    NSRange field = [why rangeOfString:@"LinkedFunction { symbol: "];
+    if (field.location == NSNotFound) return nil;
+    NSString *value = [why substringFromIndex:NSMaxRange(field)];
+    NSString *quote = [value hasPrefix:@"\\\""] ? @"\\\"" : @"\"";
+    if (![value hasPrefix:quote]) return nil;
+    NSString *body = [value substringFromIndex:quote.length];
+    NSRange end = [body rangeOfString:[quote stringByAppendingString:@" }"]];
+    if (end.location == NSNotFound || !end.location) return nil;
+    return [body substringToIndex:end.location];
+}
+
 // A kernel that calls visible functions it does not define (`NeedsInput(LinkedFunction { symbol: "..." })`): link the library's function of
 // each symbol the refusals name and make the pipeline again, until it is made or a symbol names no function of the library.
 static bool linkedKernel(id<MTLDevice> device, id<MTLLibrary> lib, id<MTLFunction> kernel, NSError **error) {
     NSMutableArray<id<MTLFunction>> *linked = [NSMutableArray array];
     NSMutableSet<NSString *> *symbols = [NSMutableSet set];
     for (unsigned round = 0; round < 16 && !stopping(); ++round) {
-        NSString *why = (*error).localizedDescription;
-        NSRange at = [why rangeOfString:@"LinkedFunction { symbol: \""];
-        if (at.location == NSNotFound) return false;
-        NSString *rest = [why substringFromIndex:NSMaxRange(at)];
-        NSRange end = [rest rangeOfString:@"\""];
-        if (end.location == NSNotFound) return false;
-        NSString *symbol = [rest substringToIndex:end.location];
+        NSString *symbol = missingLinkedFunction((*error).localizedDescription);
+        if (!symbol) return false;
         if ([symbols containsObject:symbol]) return false;
         [symbols addObject:symbol];
         id<MTLFunction> callee = [lib newFunctionWithName:symbol];
@@ -369,7 +396,6 @@ static id<MTLFunction> defaultFunction(id<MTLLibrary> lib, NSString *name, unsig
     return function;
 }
 
-#if !TARGET_OS_OSX
 static id<MTLFunction> primingMPSBatch(id<MTLLibrary> library, NSString *name, NSError *error) {
     if (![error.localizedDescription containsString:@"InvalidDescriptor(OverlappingArgument"] ||
         ![library respondsToSelector:@selector(nb_newFunctionForPriming:requiredOnly:oneIndex:)] || stopping()) return nil;
@@ -377,13 +403,11 @@ static id<MTLFunction> primingMPSBatch(id<MTLLibrary> library, NSString *name, N
     if (!batch.required || batch.index >= UINT32_MAX) return nil;
     return [(NSObject *)library nb_newFunctionForPriming:name requiredOnly:YES oneIndex:(uint32_t)batch.index];
 }
-#endif
 
 static bool buildPrimeRender(id<MTLDevice> device, MTLRenderPipelineDescriptor *descriptor,
                              MTLPixelFormat format, NSError **error) {
     *error = nil;
     if ([device newRenderPipelineStateWithDescriptor:descriptor error:error]) return true;
-#if !TARGET_OS_OSX
     // QuartzCore's auxiliary attachment must remain single-channel in both target formats.
     for (unsigned retry = 0; retry < 16 && !stopping(); ++retry) {
         NSString *why = (*error).localizedDescription;
@@ -401,9 +425,6 @@ static bool buildPrimeRender(id<MTLDevice> device, MTLRenderPipelineDescriptor *
         *error = nil;
         if ([device newRenderPipelineStateWithDescriptor:descriptor error:error]) return true;
     }
-#else
-    (void)format;
-#endif
     return false;
 }
 
@@ -497,7 +518,6 @@ static std::string library(id<MTLDevice> device, const std::string &path, const 
                     } else if (type == MTLFunctionTypeKernel) {
                         ++kernels;
                         ok = [device newComputePipelineStateWithFunction:function error:&error] != nil;
-#if !TARGET_OS_OSX
                         if (!ok) {
                             id<MTLFunction> variant = primingMPSBatch(lib, name, error);
                             if (variant) {
@@ -507,7 +527,6 @@ static std::string library(id<MTLDevice> device, const std::string &path, const 
                                 ok = [device newComputePipelineStateWithFunction:function error:&error] != nil;
                             }
                         }
-#endif
                         if (!ok && [error.localizedDescription containsString:@"LinkedFunction"]) {
                             ok = linkedKernel(device, lib, function, &error);
                             if (ok) ++linkedMade;
@@ -537,13 +556,10 @@ static std::string library(id<MTLDevice> device, const std::string &path, const 
                         // The render server's framebuffer is half-float (RGhA) on this board: its pipelines draw into RGBA16Float, a state
                         // of its own to Turnip, so the same pair is made for it too.
                         if (ok) {
-#if !TARGET_OS_OSX
                             for (NSUInteger i = 0; i < 8; ++i)
                                 if (d.colorAttachments[i].pixelFormat == MTLPixelFormatBGRA8Unorm)
                                     d.colorAttachments[i].pixelFormat = MTLPixelFormatRGBA16Float;
-#else
-                            d.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA16Float;
-#endif
+
                             NSError *half = nil;
                             if (buildPrimeRender(device, d, MTLPixelFormatRGBA16Float, &half)) ++halfMade;
                             else {ok = false; error = half;}
@@ -662,26 +678,22 @@ static void run(id<MTLDevice> device, std::string root, unsigned delaySeconds, c
         return true;
 #endif
     };
+    const bool versionedFunctions = TARGET_OS_OSX || checkpoints != nullptr;
     unsigned eligible = 0;
     std::set<std::string> eligiblePaths;
     for (const std::string &path : paths) if (selected(path)) {
         ++eligible;
         struct stat st = {};
         if (stat(path.c_str(), &st) != 0) continue;
-        const std::string revision = "\t" + std::to_string(st.st_size) + "\t" + std::to_string(st.st_mtimespec.tv_sec);
-        const auto libraryRevision = checkpoints ? revision + "." + std::to_string(st.st_mtimespec.tv_nsec) : revision;
-        eligiblePaths.insert(checkpoints ? path + libraryRevision : path);
-        const std::string id = path + libraryRevision + "\t" + build;
+        const auto revision = libraryRevision(st, versionedFunctions);
+        eligiblePaths.insert(versionedFunctions ? path + revision : path);
+        const std::string id = path + revision + "\t" + build;
         if (done.count(id)) ++finished;
     }
     const std::string suffix = "\t" + build;
     unsigned resumed = 0;
-    for (const std::string &key : functionsDone) {
-        if (key.size() < suffix.size() || key.compare(key.size() - suffix.size(), suffix.size(), suffix) != 0) continue;
-        const size_t name = key.find('\t'), revision = key.find('\t', name + 1), end = key.size() - suffix.size();
-        if (name == std::string::npos || revision > end) continue;
-        if (eligiblePaths.count(key.substr(0, name) + (checkpoints ? key.substr(revision, end - revision) : ""))) ++resumed;
-    }
+    for (const auto &key : functionsDone)
+        if (functionMatchesInventory(key, suffix, eligiblePaths, versionedFunctions)) ++resumed;
     native_prime_functions_resumed = resumed;
     native_prime_libraries_done = finished;
     native_prime_libraries_total = eligible;
@@ -704,9 +716,8 @@ static void run(id<MTLDevice> device, std::string root, unsigned delaySeconds, c
             continue;
         }
         // The runtime's and Turnip's builds end the id: a newer one primes every library again (buildId()).
-        const std::string revision = "\t" + std::to_string(st.st_size) + "\t" + std::to_string(st.st_mtimespec.tv_sec);
-        const auto libraryRevision = checkpoints ? revision + "." + std::to_string(st.st_mtimespec.tv_nsec) : revision;
-        const std::string id = path + libraryRevision + "\t" + build;
+        const auto revision = libraryRevision(st, versionedFunctions);
+        const std::string id = path + revision + "\t" + build;
         if (done.count(id)) continue;
         if (auto visited = partial.find(id); visited != partial.end()) {
             native_prime_libraries_failed = native_prime_libraries_failed + 1;
@@ -717,7 +728,7 @@ static void run(id<MTLDevice> device, std::string root, unsigned delaySeconds, c
         const auto earlierRefusals = native_prime_functions_refused, earlierSkips = native_prime_functions_skipped;
         bool complete = false, loaded = false;
         appendLine(logPath, library(device, path, current, bad, functionsPath, functionsDone, refusedPath, refusedDone,
-                                   build, checkpoints ? libraryRevision : "", complete, loaded, checkpoints));
+                                   build, versionedFunctions ? revision : "", complete, loaded, checkpoints));
         if (stopping()) break;
         native_prime_libraries_primed = native_prime_libraries_primed + 1;
         if (complete) {
