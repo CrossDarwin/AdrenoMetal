@@ -1,0 +1,86 @@
+diff --git a/crates/metal2vulkan-air/src/canon/sccp.rs b/crates/metal2vulkan-air/src/canon/sccp.rs
+index fda9e3ea5..f8f467676 100644
+--- a/crates/metal2vulkan-air/src/canon/sccp.rs
++++ b/crates/metal2vulkan-air/src/canon/sccp.rs
+@@ -1088,12 +1088,18 @@ impl<'b> Solver<'b> {
+     }
+ 
+     /// `a op b` with one operand undefined, where the other can decide it: that operand when it
+-    /// does ([`Folder::absorbs`]), and unknown while it is. `None` for every other pair.
++    /// does ([`Folder::absorbs`]), and unknown while it is. A zero integer mask also decides an
++    /// `and` whose other operand is a runtime value.
+     fn absorbed(&self, op: BinOp, a: Value, b: Value, cx: &Context<'_>) -> Option<Lat> {
+         if !matches!(op, BinOp::And | BinOp::Or | BinOp::Mul) {
+             return None;
+         }
+         match (self.lat(a), self.lat(b)) {
++            (Lat::Bottom, Lat::Const(k)) | (Lat::Const(k), Lat::Bottom)
++                if op == BinOp::And && cx.folder.absorbs(op, k) =>
++            {
++                Some(Lat::Const(k))
++            }
+             (Lat::Fc(_), Lat::Top) | (Lat::Top, Lat::Fc(_)) => Some(Lat::Top),
+             (Lat::Fc(_), Lat::Const(k)) | (Lat::Const(k), Lat::Fc(_))
+                 if cx.folder.absorbs(op, k) =>
+diff --git a/crates/metal2vulkan-air/src/canon/tests.rs b/crates/metal2vulkan-air/src/canon/tests.rs
+index 412741c5e..9c7271af1 100644
+--- a/crates/metal2vulkan-air/src/canon/tests.rs
++++ b/crates/metal2vulkan-air/src/canon/tests.rs
+@@ -2809,16 +2809,29 @@ fn a_phi_drops_the_value_of_a_deleted_predecessor() {
+ 
+ #[test]
+ fn an_unknown_intrinsic_fails_only_when_it_survives() {
+-    let build = |gate: bool| {
++    let build = |gate: bool, runtime_mask: Option<bool>| {
+         let mut m = ModuleBuilder::new();
+         let void = m.void();
+         let i1 = m.int(1);
+         let fty = m.fn_ty(void, &[]);
++        let dev = m.ptr(AddrSpace::Device);
++        let kernel_ty = m.fn_ty(void, &[dev]);
+         let decl = m.declare("air.some_future_op", fty);
+         let c = m.const_int(i1, u64::from(gate));
+-        let mut f = m.define("k", fty);
++        let mut f = m.define("k", kernel_ty);
+         let (t, e) = (f.block(), f.block());
+-        f.cond_br(c, t, e);
++        let condition = match runtime_mask {
++            Some(reverse) => {
++                let unknown = load(&mut f, i1, arg(0));
++                if reverse {
++                    f.bin(BinOp::And, c, unknown)
++                } else {
++                    f.bin(BinOp::And, unknown, c)
++                }
++            }
++            None => c,
++        };
++        f.cond_br(condition, t, e);
+         f.switch_to(t);
+         call(&mut f, void, Callee::UnknownIntrinsic(decl), &[]);
+         f.ret(None);
+@@ -2826,15 +2839,17 @@ fn an_unknown_intrinsic_fails_only_when_it_survives() {
+         f.ret(None);
+         let k = f.finish();
+         let module = m.finish().unwrap();
+-        let abi = abi(vec![kernel(k, Vec::new())], Vec::new());
++        let abi = abi(vec![kernel(k, vec![buffer(0, 0)])], Vec::new());
+         specialize(module, &abi, &request(&[]), &mut meter())
+     };
+-    let e = build(false).unwrap();
+-    assert_eq!(e.module.parts().funcs.len(), 1, "the declaration is pruned");
+-    let Error::Unsupported(u) = build(true).unwrap_err() else {
+-        panic!();
+-    };
+-    assert_eq!(u.feature, Feature::UnknownIntrinsic);
++    for runtime_mask in [None, Some(false), Some(true)] {
++        let e = build(false, runtime_mask).unwrap();
++        assert_eq!(e.module.parts().funcs.len(), 1, "the declaration is pruned");
++        let Error::Unsupported(u) = build(true, runtime_mask).unwrap_err() else {
++            panic!();
++        };
++        assert_eq!(u.feature, Feature::UnknownIntrinsic);
++    }
+ }
+ 
+ #[test]
