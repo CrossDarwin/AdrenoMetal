@@ -428,12 +428,20 @@ static id<MTLFunction> defaultFunction(id<MTLLibrary> lib, NSString *name, unsig
     return function;
 }
 
-static id<MTLFunction> primingMPSBatch(id<MTLLibrary> library, NSString *name, NSError *error) {
+static id<MTLFunction> primingOverlappingKernel(id<MTLLibrary> library, NSString *name, NSError *error) {
     if (![error.localizedDescription containsString:@"InvalidDescriptor(OverlappingArgument"] ||
         ![library respondsToSelector:@selector(nb_newFunctionForPriming:requiredOnly:oneIndex:)] || stopping()) return nil;
-    MTLFunctionConstant *batch = [library newFunctionWithName:name].functionConstantsDictionary[@"MPSMaxBatchSize"];
-    if (!batch.required || batch.index >= UINT32_MAX) return nil;
-    return [(NSObject *)library nb_newFunctionForPriming:name requiredOnly:YES oneIndex:(uint32_t)batch.index];
+    NSDictionary<NSString *, MTLFunctionConstant *> *constants = [library newFunctionWithName:name].functionConstantsDictionary;
+    MTLFunctionConstant *batch = constants[@"MPSMaxBatchSize"];
+    if (batch.required && batch.index < UINT32_MAX)
+        return [(NSObject *)library nb_newFunctionForPriming:name requiredOnly:YES oneIndex:(uint32_t)batch.index];
+#if TARGET_OS_OSX
+    // Zeroing optional resource indices can bind two live arguments to slot zero.
+    for (MTLFunctionConstant *constant in constants.allValues)
+        if (!constant.required)
+            return [(NSObject *)library nb_newFunctionForPriming:name requiredOnly:YES oneIndex:UINT32_MAX];
+#endif
+    return nil;
 }
 
 static bool buildPrimeRender(id<MTLDevice> device, MTLRenderPipelineDescriptor *descriptor,
@@ -578,7 +586,7 @@ static std::string library(id<MTLDevice> device, const std::string &path, const 
                         ++kernels;
                         ok = [device newComputePipelineStateWithFunction:function error:&error] != nil;
                         if (!ok) {
-                            id<MTLFunction> variant = primingMPSBatch(lib, name, error);
+                            id<MTLFunction> variant = primingOverlappingKernel(lib, name, error);
                             if (variant) {
                                 ++zeroed;
                                 function = variant;
