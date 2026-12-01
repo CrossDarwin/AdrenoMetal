@@ -6,6 +6,7 @@
 #include <TargetConditionals.h>
 #include <dlfcn.h>
 #include <fts.h>
+#include <fcntl.h>
 #include <mach-o/dyld.h>
 #include <mach-o/getsect.h>
 #include <mach-o/loader.h>
@@ -17,6 +18,8 @@
 #include <sys/sysctl.h>
 #include <errno.h>
 #include <unistd.h>
+#include <algorithm>
+#include <iterator>
 #include <set>
 #include <string>
 #include <vector>
@@ -140,6 +143,35 @@ static bool functionMatchesInventory(const std::string &key, const std::string &
     if (nameEnd > end || nameEnd == pathEnd + 1) return false;
     return eligiblePaths.count(key.substr(0, pathEnd) + (versionedFunctions ? key.substr(nameEnd, end - nameEnd) : ""));
 }
+
+#if TARGET_OS_OSX
+static std::string interruptedFunction(const std::string &path) {
+    int fd = open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) return {};
+    struct stat st = {};
+    std::string key;
+    if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0 && st.st_size <= 16384) {
+        key.resize(static_cast<size_t>(st.st_size));
+        if (pread(fd, key.data(), key.size(), 0) != st.st_size || key.find('\n') != key.size() - 1)
+            key.clear();
+        else
+            key.pop_back();
+    }
+    close(fd);
+    return key;
+}
+// A reboot can interrupt the same expensive library on every pass. Move it to
+// the end for this session, retaining its outstanding functions and failures.
+static bool rotateAfterInterruption(std::vector<std::string> &paths, const std::string &entry,
+                                    const std::string &suffix, const std::set<std::string> &inventory) {
+    if (!functionMatchesInventory(entry, suffix, inventory, true)) return false;
+    const auto path = entry.substr(0, entry.find('\t'));
+    const auto it = std::find(paths.begin(), paths.end(), path);
+    if (it == paths.end()) return false;
+    std::rotate(paths.begin(), std::next(it), paths.end());
+    return true;
+}
+#endif
 
 static uint64_t nowMs() {return clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000000;}
 
@@ -590,7 +622,10 @@ static std::string library(id<MTLDevice> device, const std::string &path, const 
             }
         }
     }
-    unlink(current.c_str());
+#if TARGET_OS_OSX
+    if (!stopping())
+#endif
+        unlink(current.c_str());
     native_prime_functions_refused = earlierRefusals + refused;
     native_prime_functions_skipped = native_prime_functions_skipped + skipped;
     complete = !stopping() && refused == 0 && skipped == 0;
@@ -622,6 +657,8 @@ static void run(id<MTLDevice> device, std::string root, unsigned delaySeconds, c
     const bool planned = access(resume.c_str(), F_OK) == 0;
     if (planned) unlink(resume.c_str());
     else for (const std::string &line : readLines(current)) appendLine(badPath, line);
+#else
+    const auto interrupted = wholeSystem ? interruptedFunction(current) : std::string{};
 #endif
     unlink(current.c_str());
     sleep(delaySeconds);
@@ -653,7 +690,7 @@ static void run(id<MTLDevice> device, std::string root, unsigned delaySeconds, c
     const uint64_t began = nowMs();
     unsigned libs = 0, finished = 0, foreign = 0;
     std::string note;
-    const std::vector<std::string> paths = libraries(listPath, note);
+    std::vector<std::string> paths = libraries(listPath, note);
     const std::string build = buildId() + (checkpoints ? "-prime-ios4" : "-prime2");
     const std::string boot = bootSession();
 #if TARGET_OS_OSX
@@ -691,6 +728,10 @@ static void run(id<MTLDevice> device, std::string root, unsigned delaySeconds, c
         if (done.count(id)) ++finished;
     }
     const std::string suffix = "\t" + build;
+#if TARGET_OS_OSX
+    if (rotateAfterInterruption(paths, interrupted, suffix, eligiblePaths))
+        appendLine(logPath, "resume after interrupted library boot=" + boot);
+#endif
     unsigned resumed = 0;
     for (const auto &key : functionsDone)
         if (functionMatchesInventory(key, suffix, eligiblePaths, versionedFunctions)) ++resumed;
