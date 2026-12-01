@@ -1422,6 +1422,7 @@ extern "C" void native_bridge_metal_trim_surface_imports(void) {trimHeldImports(
 // The system's memory pressure events this process got, for the telemetry's PE row: [0] warnings, [1] critical ones, [2] the blocks
 // the runtime gave back at them.
 static std::atomic<uint64_t> gPressureEvents[3];
+static std::atomic<uint64_t> gPressurePollSamples, gPressurePollTrims;
 // Discards the buffers, textures and heaps the caller declared Volatile or Empty that nothing uses (NativeMetalPurge.rs): all of
 // them for cause 0, the system's memory pressure signal, as the kernel purges volatile memory when it needs pages; for cause 1 those
 // idle for idleMs. The bytes discarded. Nothing with the boot argument gpu-purge=0.
@@ -1537,9 +1538,11 @@ static void watchImportPressure() {
      kern_return_t kr=host_statistics64(host,HOST_VM_INFO64,(host_info64_t)&vm,&count);
      mach_port_deallocate(mach_task_self(),host);
      if(kr==KERN_SUCCESS) {
-      const uint64_t freeBytes=(uint64_t)(vm.free_count+vm.speculative_count)*vm_page_size;
+      // HOST_VM_INFO64 already includes speculative pages in free_count.
+      const uint64_t freeBytes=(uint64_t)vm.free_count*vm_page_size;
+      gPressurePollSamples.fetch_add(1,std::memory_order_relaxed);
       if(freeBytes<(256ull<<20)) {
-       gPressureEvents[0]++;
+       gPressurePollTrims.fetch_add(1,std::memory_order_relaxed);
        native_bridge_metal_relieve_memory();
       } else if(!isRenderServer()) {
        trimTurnipBoCache(5);
@@ -8125,8 +8128,9 @@ static void phase1WriteImJsonLocked(const uint64_t im[64],mode_t mode) {
   if(n>0) at+=(size_t)n<(cap-at)?(size_t)n:(cap-at-1);
  };
  const uint64_t amin=gImSurfaceAllocMin.load(std::memory_order_relaxed);
- app("{\"schema\":1,\"uptime_us\":%llu,\"im0\":{\"page_size\":%llu,\"surfaces\":%llu,\"unaligned_h\":%llu,\"alloc_min\":%llu,\"alloc_max\":%llu},\"im1\":[",
-     (ull)nowUs(),(ull)gImPageSize.load(std::memory_order_relaxed),(ull)gImSurfaceCount.load(std::memory_order_relaxed),
+ app("{\"schema\":1,\"uptime_us\":%llu,\"pressure_poll_samples\":%llu,\"pressure_poll_trims\":%llu,\"im0\":{\"page_size\":%llu,\"surfaces\":%llu,\"unaligned_h\":%llu,\"alloc_min\":%llu,\"alloc_max\":%llu},\"im1\":[",
+     (ull)nowUs(),(ull)gPressurePollSamples.load(std::memory_order_relaxed),
+     (ull)gPressurePollTrims.load(std::memory_order_relaxed),(ull)gImPageSize.load(std::memory_order_relaxed),(ull)gImSurfaceCount.load(std::memory_order_relaxed),
      (ull)gImSurfaceUnalignedH.load(std::memory_order_relaxed),(ull)(amin==UINT64_MAX?0:amin),
      (ull)gImSurfaceAllocMax.load(std::memory_order_relaxed));
  for(unsigned i=0;i<64;++i) app(i?",%llu":"%llu",(ull)im[i]);
